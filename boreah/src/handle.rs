@@ -4,6 +4,15 @@ use crate::buffer::{View, index};
 use crate::value::check_width;
 use crate::{AccessIndex, ByteArray, ByteSink, ByteSource, Io, RegisterValue, Request};
 
+type In<T> = fn(T);
+type Out<T> = fn() -> T;
+
+// A handler can shorten a borrowed backing's lifetime to the step lifetime.
+// The return position keeps T covariant, and *const accepts unsized backings.
+// Only the function signature appears in PhantomData. The actual storage
+// borrow determines Send and Sync. No function or pointer is stored.
+type Peer<T> = fn() -> *const T;
+
 pub(crate) enum Target<'a, D: ?Sized> {
     Direct(View<'a, &'a mut D>),
     Partial(View<'a, &'a mut D>, &'a mut [u8], Range<usize>),
@@ -15,19 +24,30 @@ pub(crate) enum Target<'a, D: ?Sized> {
 pub struct ReadTarget<
     'a,
     T,
-    D: ByteSink + ?Sized = [u8],
     I: AccessIndex = usize,
+    D: ByteSink + ?Sized = [u8],
     S: ByteSource + ?Sized = [u8],
 > {
     pub(crate) target: Target<'a, D>,
-    pub(crate) marker: PhantomData<(T, I, *const S)>,
+    pub(crate) marker: PhantomData<(In<T>, I, Peer<S>)>,
 }
 
-impl<T, D: ByteSink + ?Sized, I: AccessIndex, S: ByteSource + ?Sized> ReadTarget<'_, T, D, I, S> {
+impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> ReadTarget<'_, T, I, D, S> {
+    /// Declared width of the field value in bytes.
     pub fn width(&self) -> usize {
         size_of::<T>()
     }
 
+    /// Returns `true` when a partial write needs the current value for merging.
+    ///
+    /// Supply the old value as usual, but skip side effects specific to guest
+    /// reads, such as clearing a pending interrupt. Dropping this target
+    /// without supplying a value also skips the dependent write.
+    pub fn is_rmw(&self) -> bool {
+        matches!(self.target, Target::Merge(..))
+    }
+
+    /// Encode and supply `value` for the full field.
     #[inline]
     pub fn set(self, value: T)
     where
@@ -37,13 +57,16 @@ impl<T, D: ByteSink + ?Sized, I: AccessIndex, S: ByteSource + ?Sized> ReadTarget
         self.put_bytes(value.to_bytes().as_ref());
     }
 
-    /// Panics unless the slice covers the full value.
+    /// Supply raw address-order bytes for the full field.
+    ///
+    /// Panics unless `bytes.len() == self.width()`.
     #[inline]
     pub fn put_bytes(self, bytes: &[u8]) {
         assert_eq!(bytes.len(), self.width());
         self.supply(|buf| buf.copy_from_slice(bytes), |dst| dst.put(bytes));
     }
 
+    /// Supply a repeated `byte` across the entire field.
     pub fn fill(self, byte: u8) {
         self.supply(|buf| buf.fill(byte), |dst| dst.fill(byte));
     }
@@ -66,6 +89,8 @@ impl<T, D: ByteSink + ?Sized, I: AccessIndex, S: ByteSource + ?Sized> ReadTarget
 
 pub(crate) enum Source<'a, S: ?Sized> {
     Direct(View<'a, &'a S>),
+    // `bytes` holds the full field width (`part.width`), whereas `flags` covers
+    // only the guest-requested intersection (`part.len`), so this is not a `View`.
     Merged(&'a [u8], Option<&'a mut [bool]>),
 }
 
@@ -74,18 +99,20 @@ pub(crate) enum Source<'a, S: ?Sized> {
 pub struct WriteSource<
     'a,
     T,
-    S: ByteSource + ?Sized = [u8],
     I: AccessIndex = usize,
     D: ByteSink + ?Sized = [u8],
+    S: ByteSource + ?Sized = [u8],
 > {
     pub(crate) source: Source<'a, S>,
-    pub(crate) marker: PhantomData<(T, I, *const D)>,
+    pub(crate) marker: PhantomData<(Out<T>, I, Peer<D>)>,
 }
-impl<T, S: ByteSource + ?Sized, I: AccessIndex, D: ByteSink + ?Sized> WriteSource<'_, T, S, I, D> {
+impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> WriteSource<'_, T, I, D, S> {
+    /// Declared width of the field value in bytes.
     pub fn width(&self) -> usize {
         size_of::<T>()
     }
 
+    /// Decode and consume the full field value.
     #[inline]
     pub fn get(self) -> T
     where
@@ -97,7 +124,9 @@ impl<T, S: ByteSource + ?Sized, I: AccessIndex, D: ByteSink + ?Sized> WriteSourc
         T::from_bytes(bytes)
     }
 
-    /// Panics unless the slice covers the full value.
+    /// Copy the full field's address-order bytes into `dst`.
+    ///
+    /// Panics unless `dst.len() == self.width()`.
     #[inline]
     pub fn copy_to(self, dst: &mut [u8]) {
         assert_eq!(dst.len(), self.width());
@@ -112,6 +141,7 @@ impl<T, S: ByteSource + ?Sized, I: AccessIndex, D: ByteSink + ?Sized> WriteSourc
         }
     }
 
+    /// Discard the write while marking the requested bytes handled.
     pub fn ignore(self) {
         match self.source {
             Source::Direct(src) => src.finish(),
@@ -121,8 +151,8 @@ impl<T, S: ByteSource + ?Sized, I: AccessIndex, D: ByteSink + ?Sized> WriteSourc
     }
 }
 
-impl<T, D: ByteSink + ?Sized, I: AccessIndex, S: ByteSource + ?Sized> fmt::Debug
-    for ReadTarget<'_, T, D, I, S>
+impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> fmt::Debug
+    for ReadTarget<'_, T, I, D, S>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadTarget")
@@ -130,8 +160,8 @@ impl<T, D: ByteSink + ?Sized, I: AccessIndex, S: ByteSource + ?Sized> fmt::Debug
             .finish()
     }
 }
-impl<T, D: ByteSink + ?Sized, I: AccessIndex, S: ByteSource + ?Sized> fmt::Debug
-    for WriteSource<'_, T, S, I, D>
+impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> fmt::Debug
+    for WriteSource<'_, T, I, D, S>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WriteSource")
@@ -143,21 +173,28 @@ impl<T, D: ByteSink + ?Sized, I: AccessIndex, S: ByteSource + ?Sized> fmt::Debug
 // Regions and padding have the same transfer rules. Only regions can
 // delegate a subrequest, so only they carry the opposite backing type.
 macro_rules! span {
-    ($name:ident, $offset:ident, $range:ident, $($param:ident: $bound:ident),+ ; $data:ty) => {
+    ($(#[$doc:meta])* $name:ident, $offset:ident, $range:ident, $($param:ident: $bound:ident),+ ; $data:ty) => {
+        $(#[$doc])*
         #[must_use]
         pub struct $name<'a, I: AccessIndex = usize, $($param: $bound + ?Sized = [u8]),+> {
             pub(crate) offset: usize,
             pub(crate) view: View<'a, $data>,
-            pub(crate) marker: PhantomData<(I, $(*const $param),+)>,
+            pub(crate) marker: PhantomData<(I, $(Peer<$param>),+)>,
         }
 
         impl<'a, I: AccessIndex, $($param: $bound + ?Sized),+> $name<'a, I, $($param),+> {
+            /// Starting byte offset of this intersection.
             pub fn $offset(&self) -> I { index(self.offset) }
+            /// Nonzero length of this intersection in bytes.
             pub fn len(&self) -> I { index(self.view.len) }
+            /// Always `false`; yielded spans are nonempty.
             pub fn is_empty(&self) -> bool { false }
+            /// Half-open byte range of this intersection as `usize`.
             pub fn $range(&self) -> Range<usize> { self.offset..self.offset + self.view.len }
+            /// Returns `true` if every byte in this span is marked handled (or untracked).
             pub fn all_handled(&self) -> bool { self.view.all_handled() }
-            /// Acknowledge a range relative to this handle's byte slice.
+            /// Acknowledge bytes relative to the start of this handle.
+            /// Panics if the range is inverted or exceeds the span length.
             pub fn mark_handled(&mut self, range: Range<usize>) { self.view.mark(range); }
         }
 
@@ -170,17 +207,31 @@ macro_rules! span {
         }
     }
 }
-span!(ReadRegion, offset, range, D: ByteSink, S: ByteSource; &'a mut D);
-span!(WriteRegion, offset, range, D: ByteSink, S: ByteSource; &'a S);
-span!(ReadPadding, block_offset, block_range, D: ByteSink; &'a mut D);
-span!(WritePadding, block_offset, block_range, S: ByteSource; &'a S);
+span!(
+    /// Supply the requested bytes of a region. Offsets are relative to the field or indexed element.
+    ReadRegion, offset, range, D: ByteSink, S: ByteSource; &'a mut D
+);
+span!(
+    /// Consume the requested bytes of a region. Offsets are relative to the field or indexed element.
+    WriteRegion, offset, range, D: ByteSink, S: ByteSource; &'a S
+);
+span!(
+    /// Supply bytes for one exposed padding span. Offsets are relative to the block.
+    ReadPadding, block_offset, block_range, D: ByteSink; &'a mut D
+);
+span!(
+    /// Consume or ignore one exposed padding span. Offsets are relative to the block.
+    WritePadding, block_offset, block_range, S: ByteSource; &'a S
+);
 
 macro_rules! region {
     ($name:ident, $io:ident) => {
         impl<I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> $name<'_, I, D, S> {
+            /// Field-relative starting byte offset as `usize`.
             pub fn offset_usize(&self) -> usize {
                 self.offset
             }
+            /// Intersection length in bytes as `usize`.
             pub fn len_usize(&self) -> usize {
                 self.view.len
             }
@@ -207,7 +258,9 @@ mod sealed {
 macro_rules! read_span {
     ($name:ident $(, $s:ident)?) => {
         impl<I: AccessIndex, D: ByteSink + ?Sized $(, $s: ByteSource + ?Sized)?> $name<'_, I, D $(, $s)?> {
+            /// Fill the entire span with `byte` and mark it handled.
             pub fn fill(self, byte: u8) { self.view.fill(byte); }
+            /// Copy `src` into the span and mark it handled. Panics on length mismatch.
             pub fn put_bytes(self, src: &[u8]) { self.view.put(src); }
             /// Borrow from a byte slice or array without marking coverage.
             /// Call `mark_handled` after processing.
@@ -223,7 +276,9 @@ read_span!(ReadPadding);
 macro_rules! write_span {
     ($name:ident $(, $d:ident)?) => {
         impl<I: AccessIndex, $($d: ByteSink + ?Sized,)? S: ByteSource + ?Sized> $name<'_, I, $($d,)? S> {
+            /// Discard the span and mark it handled.
             pub fn ignore(self) { self.view.finish(); }
+            /// Copy the span into `dst` and mark it handled. Panics on length mismatch.
             pub fn copy_to(self, dst: &mut [u8]) { self.view.copy(dst); }
             /// Borrow from a byte slice or array without marking coverage.
             /// Call `mark_handled` after processing.

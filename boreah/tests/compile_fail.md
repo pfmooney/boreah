@@ -156,3 +156,54 @@ fn borrow<S: ByteSource + AsRef<[u8]>>(padding: WritePadding<'_, usize, S>) {
     let _ = padding.bytes();
 }
 ```
+
+The scratch array must match the block even for a one-byte request.
+
+```compile_fail,E0308
+#[boreah::reg_block]
+#[repr(C)]
+struct Map { value: u32 }
+let request = boreah::Request::write(0usize, &[1]).unwrap();
+let _ = <Map as boreah::RegBlock>::access_with_scratch(request, &mut [0; 1]);
+```
+
+Callers cannot bypass the scratch size check through the internal constructor.
+
+```compile_fail,E0624
+#[boreah::reg_block]
+#[repr(C)]
+struct Map { value: u32 }
+let request = boreah::Request::write(0usize, &[1]).unwrap();
+let _ = boreah::Cursor::<Map, _, _, _, _>::new(request, [0; 1]);
+```
+
+Creating a cursor alone never performs a transfer.
+
+```compile_fail
+#![deny(unused_must_use)]
+#[boreah::reg_block(backed)]
+#[repr(C)]
+struct Map { value: u16 }
+fn main() {
+    Map::access(boreah::Request::write(0usize, &[1, 2]).unwrap());
+}
+```
+
+The active backing still constrains whether a handle can cross threads.
+
+```compile_fail,E0277
+use boreah::{ByteBuffer, ByteSource, WriteRegion};
+use core::cell::Cell;
+
+struct Source(Cell<u8>);
+impl ByteBuffer for Source {
+    fn len(&self) -> usize { 1 }
+}
+impl ByteSource for Source {
+    fn read_at(&self, _: usize, dst: &mut [u8]) { dst.fill(self.0.get()); }
+}
+fn require_send<T: Send>() {}
+fn main() {
+    require_send::<WriteRegion<'_, usize, [u8], Source>>();
+}
+```

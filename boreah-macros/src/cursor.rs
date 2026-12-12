@@ -1,186 +1,199 @@
-//! Layout-specific dispatch. All byte movement and phase state live in Engine.
+//! Layout-specific dispatch. The runtime owns the cursor, its loop and all
+//! byte movement.
+//!
+//! Each arm takes the direction state by value. Automatic transfers
+//! return it to the loop. A step can consume it to lend a handle.
 
-use crate::{Config, Field, access};
-use proc_macro2::TokenStream;
+use crate::{Access, Config, Field, Handling, access};
+use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 
 pub fn generate(cfg: &Config) -> TokenStream {
-    let block = cfg.block();
-    let vis = cfg.visibility();
-    let names = &cfg.names;
-    let cursor = &names.cursor;
-    let borrowed = &names.borrowed_cursor;
-    let field = &names.field;
-    let params = access::parameters(false);
-    let defaults = access::parameters(true);
-    let owned = quote!([u8; #block::SCRATCH_SIZE]);
-    let request = quote!(::boreah::Request<'a, __I, __D, __S>);
-    let methods = methods(cfg);
-    quote! {
-        #vis struct #cursor<'a, #defaults, __B = #owned, const __EXPOSE: bool = false> {
-            inner: ::boreah::engine::Engine<'a, #field, __I, __D, __S, __B>,
-        }
-
-        #vis type #borrowed<'a, 's, __I = usize, __D = [u8], __S = [u8]> =
-            #cursor<'a, __I, __D, __S, &'s mut #owned>;
-
-        impl #block {
-            pub fn access<'a, #params>(request: #request) -> #cursor<'a, __I, __D, __S> {
-                #cursor { inner: ::boreah::engine::Engine::new(request, Self::SIZE, [0; Self::SCRATCH_SIZE]) }
-            }
-            pub fn access_with_scratch<'a, 's, #params>(request: #request, scratch: &'s mut #owned)
-                -> #borrowed<'a, 's, __I, __D, __S>
-            {
-                #cursor { inner: ::boreah::engine::Engine::new(request, Self::SIZE, scratch) }
-            }
-        }
-
-        impl<'a, #params, __B: ::core::convert::AsMut<[u8]>, const __EXPOSE: bool>
-            #cursor<'a, __I, __D, __S, __B, __EXPOSE>
-        {
-            pub fn has_remainder(&self) -> bool { self.inner.has_remainder() }
-            #[must_use]
-            pub fn into_remainder(self) -> ::core::option::Option<#request> { self.inner.into_remainder() }
-            pub fn all_handled(&self) -> bool { self.inner.all_handled() }
-        }
-        impl<'a, #params, __B: ::core::convert::AsMut<[u8]>> #cursor<'a, __I, __D, __S, __B> {
-            pub fn with_padding_fill(mut self, byte: u8) -> Self {
-                self.inner.configure(byte);
-                self
-            }
-            pub fn expose_padding(mut self) -> #cursor<'a, __I, __D, __S, __B, true> {
-                self.inner.configure(0);
-                #cursor { inner: self.inner }
-            }
-        }
-        #methods
-    }
-}
-
-fn methods(cfg: &Config) -> TokenStream {
+    let rt = &cfg.runtime;
     let block = cfg.block();
     let names = &cfg.names;
-    let cursor = &names.cursor;
     let field = &names.field;
-    let step = &names.step;
-    let exposed = &names.exposed_step;
-    let params = access::parameters(false);
-    let args = cfg.has_handles().then(|| quote!(<'step, __I, __D, __S>));
-    let (method, regs) = if cfg.backed {
-        (quote!(next_with), quote!(, regs: &mut #block))
-    } else {
-        (quote!(next), quote!())
+    let params = access::parameters(rt, false);
+    let owned = quote!([::core::primitive::u8; #block::SCRATCH_SIZE]);
+    let request = quote!(#rt::Request<'a, __I, __D, __S>);
+    let gat = quote!(
+        'a,
+        __I: #rt::AccessIndex,
+        __D: #rt::ByteSink + ?::core::marker::Sized + 'a,
+        __S: #rt::ByteSource + ?::core::marker::Sized + 'a
+    );
+    let access_type = |dir| {
+        let name = names.access(dir);
+        let args = cfg.manual(dir).next().map(|_| quote!(<'a, __I, __D, __S>));
+        quote!(#name #args)
     };
-    let automatic = cfg.backed
+    let read_type = access_type(Access::Read);
+    let write_type = access_type(Access::Write);
+    let (notify, instance) = if cfg.backed {
+        let notify = &names.notify;
+        (quote!(#notify), quote!(Self))
+    } else {
+        (quote!(::core::convert::Infallible), quote!(()))
+    };
+    let automatic = (cfg.backed
         && !cfg.has_handles()
-        && !cfg.fields.iter().any(|f| f.notify_read || f.notify_write);
-    let apply = automatic.then(|| {
-        quote! {
-            pub fn apply(&mut self, regs: &mut #block) {
-                let _ = self.next_with(regs);
+        && !cfg
+            .fields
+            .iter()
+            .any(|f| f.notifies(Access::Read) || f.notifies(Access::Write)))
+    .then(|| quote!(impl #rt::Automatic for #block {}));
+
+    let bounds = quote!(
+        's,
+        __I: #rt::AccessIndex,
+        __D: #rt::ByteSink + ?::core::marker::Sized + 's,
+        __S: #rt::ByteSource + ?::core::marker::Sized + 's,
+        __B: ::core::convert::AsMut<[::core::primitive::u8]>
+    );
+    let step = quote!(#rt::CursorStep<'s, Self, __I, __D, __S>);
+    let reader = quote!(#rt::engine::Reader<'s, #field, __I, __D, __S, __B>);
+    let writer = quote!(#rt::engine::Writer<'s, #field, __I, __D, __S, __B>);
+    let part = quote!(#rt::engine::Part<#field>);
+    let reads = cfg.fields.iter().map(|f| dispatch(cfg, f, Access::Read));
+    let writes = cfg.fields.iter().map(|f| dispatch(cfg, f, Access::Write));
+
+    quote! {
+        impl #block {
+            /// Create a cursor with inline scratch. Check `has_remainder()` before
+            /// the first step if the whole transfer must fit in this block.
+            pub fn access<'a, #params>(__request: #request) -> #rt::Cursor<'a, Self, __I, __D, __S> {
+                <Self as #rt::RegBlock>::access(__request)
+            }
+            /// Create a cursor using a caller-supplied array of `SCRATCH_SIZE` bytes.
+            /// Its initial contents can be arbitrary. Its final contents are unspecified.
+            pub fn access_with_scratch<'a, 's, #params>(__request: #request, __scratch: &'s mut #owned)
+                -> #rt::BorrowedCursor<'a, 's, Self, __I, __D, __S>
+            {
+                <Self as #rt::RegBlock>::access_with_scratch(__request, __scratch)
             }
         }
-    });
-    // Specialize the same loop for each padding policy. There is no
-    // intermediate step enum or runtime mode test.
-    let modes = [false, true].map(|expose| {
-        let (result, padding, extra) = if expose {
-            (quote!(#exposed<'step, __I, __D, __S>), quote! {
-                return ::core::option::Option::Some(if self.inner.is_read() {
-                    #exposed::ReadPadding(self.inner.read_padding(part))
-                } else {
-                    #exposed::WritePadding(self.inner.write_padding(part))
-                });
-            }, None)
-        } else {
-            (quote!(#step #args), quote!(self.inner.padding(part);), apply.as_ref())
-        };
-        let output = if expose { exposed } else { step };
-        let arms = cfg.fields.iter().map(|f| {
-            let name = &f.name;
-            let read = action(cfg, f, output, true);
-            let write = action(cfg, f, output, false);
-            let zero = f.zero;
-            let condition = if f.automatic || f.region || f.read.is_none() || f.write.is_none() {
-                quote!(self.inner.is_read())
-            } else {
-                quote!(self.inner.read_phase(part, #zero))
-            };
-            quote! {
-                ::core::option::Option::Some(#field::#name) => {
-                    if #condition { #read } else { #write }
-                }
+
+        impl #rt::RegBlock for #block {
+            type Field = #field;
+            type Read<#gat> = #read_type;
+            type Write<#gat> = #write_type;
+            type Notify = #notify;
+            type Instance = #instance;
+            type Scratch = #owned;
+            const SIZE: ::core::primitive::usize = #block::SIZE;
+            #[doc(hidden)]
+            type __Dispatch = Self;
+        }
+
+        #[doc(hidden)]
+        impl #rt::engine::Dispatch<Self> for #block {
+            #[inline]
+            fn part(
+                __pos: ::core::primitive::usize,
+                __remaining: ::core::primitive::usize,
+            ) -> ::core::option::Option<#part> {
+                Self::__boreah_part(__pos, __remaining)
             }
-        });
-        quote! {
-            impl<'a, #params, __B: ::core::convert::AsMut<[u8]>> #cursor<'a, __I, __D, __S, __B, #expose> {
-                #extra
-                #[inline]
-                #[allow(clippy::should_implement_trait, clippy::never_loop)]
-                pub fn #method<'step>(&'step mut self #regs) -> ::core::option::Option<#result> {
-                    loop {
-                        let part = self.inner.advance(#block::__boreah_part)?;
-                        match part.field {
-                            #(#arms,)*
-                            ::core::option::Option::None if #block::HAS_PADDING => { #padding }
-                            ::core::option::Option::None => ::core::unreachable!("contiguous block"),
-                        }
-                    }
-                }
+
+            #[inline]
+            fn read<#bounds>(
+                mut __reader: #reader,
+                __part: #part,
+                __field: #field,
+                __regs: &mut #instance,
+            ) -> ::core::ops::ControlFlow<#step, #reader> {
+                match __field { #(#reads)* }
+            }
+
+            #[inline]
+            fn write<#bounds>(
+                mut __writer: #writer,
+                __part: #part,
+                __field: #field,
+                __regs: &mut #instance,
+            ) -> ::core::ops::ControlFlow<#step, #writer> {
+                match __field { #(#writes)* }
             }
         }
-    });
-    quote!(#(#modes)*)
+
+        #automatic
+    }
 }
 
-fn action(cfg: &Config, f: &Field, output: &proc_macro2::Ident, read: bool) -> TokenStream {
-    let names = &cfg.names;
-    let Some(variant) = (if read { &f.read } else { &f.write }) else {
-        let byte = f.fill;
-        return if read {
-            quote!(self.inner.fill(part, #byte);)
-        } else {
-            quote!(self.inner.acknowledge(part);)
-        };
-    };
-    if f.automatic {
-        let member = &f.member;
-        let subscript = f.indexed.then(|| quote!([part.index]));
-        let place = quote!(regs.#member #subscript);
-        let zero = f.zero;
-        let transfer = if read {
-            quote!(self.inner.load(part, #place);)
-        } else {
-            quote! {
-                #place = self.inner.store(part, #zero, || #place);
-                self.inner.acknowledge(part);
-            }
-        };
-        let enabled = if read { f.notify_read } else { f.notify_write };
-        let notify = enabled.then(|| {
-            let name = &names.notify;
-            let variant = access::notification(f, read);
-            let index = f.indexed.then(|| quote!((part.index)));
-            quote!(return ::core::option::Option::Some(#output::Notify(#name::#variant #index));)
-        });
-        return quote!(#transfer #notify);
+fn side(dir: Access) -> TokenStream {
+    match dir {
+        Access::Read => quote!(__reader),
+        Access::Write => quote!(__writer),
     }
+}
 
-    let (direction, access) = if read {
-        (quote!(Read), &names.read)
+fn dispatch(cfg: &Config, f: &Field, dir: Access) -> TokenStream {
+    let rt = &cfg.runtime;
+    let field = &cfg.names.field;
+    let name = &f.name;
+    let side = side(dir);
+    let flow = quote!(::core::ops::ControlFlow);
+    let body = if f.variant(dir).is_none() {
+        let byte = f.fill;
+        match dir {
+            Access::Read => quote!({ #side.fill(__part, #byte); #flow::Continue(#side) }),
+            Access::Write => quote!({ #side.ignore(__part); #flow::Continue(#side) }),
+        }
+    } else if let Handling::Backed { zero, .. } = f.handling {
+        let member = &f.member;
+        let subscript = f.indexed.then(|| quote!([__part.index]));
+        let place = quote!(__regs.#member #subscript);
+        let transfer = match dir {
+            Access::Read => quote!(#side.load(__part, #place);),
+            Access::Write => quote!(#place = #side.store(__part, #zero, || #place);),
+        };
+        let result = if f.notifies(dir) {
+            let notify = &cfg.names.notify;
+            let variant = access::notification(f, dir);
+            let index = f.indexed.then(|| quote!((__part.index)));
+            quote!(#flow::Break(#rt::Step::Notify(#notify::#variant #index)))
+        } else {
+            quote!(#flow::Continue(#side))
+        };
+        quote!({ #transfer #result })
     } else {
-        (quote!(Write), &names.write)
+        let step = lend(cfg, f, dir);
+        quote!(#flow::Break(#step))
     };
-    let handle = match (read, f.region) {
-        (true, true) => quote!(read_region),
-        (false, true) => quote!(write_region),
-        (true, false) => quote!(target),
-        (false, false) => quote!(input),
+    quote!(#field::#name => #body,)
+}
+
+// Consume the direction state to build the handle for a lent field.
+fn lend(cfg: &Config, f: &Field, dir: Access) -> TokenStream {
+    let rt = &cfg.runtime;
+    let names = &cfg.names;
+    let side = side(dir);
+    let index = f.indexed.then(|| quote!(__part.index,));
+    let step = |direction: Access, variant: &Ident, handle: TokenStream| {
+        let (step_variant, access_enum) = match direction {
+            Access::Read => (quote!(Read), &names.read),
+            Access::Write => (quote!(Write), &names.write),
+        };
+        quote!(#rt::Step::#step_variant(#access_enum::#variant(#index #side.#handle(__part))))
     };
-    let index = f.indexed.then(|| quote!(part.index,));
-    quote! {
-        return ::core::option::Option::Some(#output::#direction(
-            #access::#variant(#index self.inner.#handle(part))
-        ));
+    match (f.handling, dir, &f.read, &f.write) {
+        (Handling::Region, Access::Read, Some(read), _) => step(Access::Read, read, quote!(region)),
+        (Handling::Region, Access::Write, _, Some(write)) => {
+            step(Access::Write, write, quote!(region))
+        }
+        (Handling::ManualWhole { .. }, Access::Read, Some(read), _) => {
+            step(Access::Read, read, quote!(target))
+        }
+        (Handling::ManualWhole { zero }, Access::Write, read, Some(write)) => {
+            let input = step(Access::Write, write, quote!(input));
+            match read {
+                Some(read) if !zero => {
+                    let merge = step(Access::Read, read, quote!(merge));
+                    quote!(if #side.read_phase(__part) { #merge } else { #input })
+                }
+                _ => input,
+            }
+        }
+        _ => unreachable!("only enabled manual fields and regions lend handles"),
     }
 }

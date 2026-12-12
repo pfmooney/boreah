@@ -1,6 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
-#![deny(warnings)]
+#![deny(warnings, missing_docs)]
+//! Compile the generated API under strict consumer lints.
 
 use boreah::reg_block;
 
@@ -130,8 +131,31 @@ fn field_aliases_are_distinct_across_blocks() {
     assert_eq!(TestType::FIELDS[0].size(), 2);
 }
 
-#[allow(unused_macros)]
+#[allow(unused_macros, non_camel_case_types, dead_code)]
 mod shadowed {
+    type usize = core::primitive::u8;
+    type u8 = core::primitive::u16;
+    type bool = core::primitive::u32;
+    type str = core::primitive::u64;
+
+    // Unqualified binding patterns can accidentally match these constants.
+    #[allow(non_upper_case_globals)]
+    mod names {
+        pub const byte: u8 = 0;
+        pub const index: usize = 0;
+        pub const pos: usize = 0;
+        pub const remaining: usize = 0;
+        pub const max: usize = 0;
+        pub const handle: () = ();
+        pub const fmt: () = ();
+        pub const regs: () = ();
+        pub const part: () = ();
+        pub const request: () = ();
+        pub const scratch: () = ();
+    }
+    #[allow(unused_imports)]
+    use names::*;
+
     macro_rules! assert {
         ($($args:tt)*) => {
             compile_error!("local assert!")
@@ -151,14 +175,92 @@ mod shadowed {
     #[boreah::reg_block(backed, field = Sized)]
     #[repr(C)]
     struct Bank {
-        #[reg(indexed)]
-        data: [u32; 2],
+        #[reg(indexed, notify(write))]
+        data: [core::primitive::u32; 2],
         #[reg(manual)]
-        control: u8,
+        control: core::primitive::u8,
+        #[reg(indexed, region)]
+        window: [core::primitive::u8; 4],
     }
 
     #[test]
     fn generated_code_uses_core_names() {
         assert_eq!(Bank::locate(8), Some(Sized::Control));
+        assert_eq!(Sized::Window.name(), "window");
+    }
+}
+
+// Public generated items should have docs even when private fields do not.
+#[reg_block(backed, module = timer)]
+#[repr(C)]
+/// Registers for a timer.
+pub struct Timer {
+    #[reg(notify(read))]
+    status: u32,
+    #[reg(manual)]
+    mask: u32,
+}
+
+#[reg_block(layout = "private")]
+#[repr(C)]
+pub struct Window {
+    data: u32,
+}
+
+#[reg_block(backed)]
+#[repr(C)]
+/// Automatically stored counters.
+pub struct Counters {
+    #[reg(indexed)]
+    counts: [u16; 2],
+}
+
+mod shadowed_const_argument {
+    use boreah::{Request, Step, reg_block};
+
+    struct Shape<const N: usize>;
+    trait Array {
+        type Items;
+    }
+    impl Array for Shape<2> {
+        type Items = [u16; 2];
+    }
+    impl Array for Shape<4> {
+        type Items = [u8; 4];
+    }
+
+    #[reg_block]
+    #[repr(C)]
+    struct Bank {
+        #[reg(indexed)]
+        data: <Shape<
+            {
+                // The two types have the same total width but different strides.
+                struct Bank;
+                impl Bank {
+                    const COUNT: usize = 4;
+                }
+                let _ = Bank::COUNT;
+                Self::COUNT
+            },
+        > as Array>::Items,
+    }
+
+    impl Bank {
+        const COUNT: usize = 2;
+    }
+
+    #[test]
+    fn const_argument_keeps_layout_self_and_indexed_stride() {
+        let mut c = Bank::access(Request::write(0usize, b"abcd").unwrap());
+        assert_eq!(Bank::SCRATCH_SIZE, 2);
+        for (expected, bytes) in [*b"ab", *b"cd"].into_iter().enumerate() {
+            let Some(Step::Write(BankWrite::Data(i, h))) = c.next() else {
+                panic!()
+            };
+            assert_eq!(i, expected);
+            assert_eq!(h.get().to_ne_bytes(), bytes);
+        }
+        assert!(c.next().is_none());
     }
 }

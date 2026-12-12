@@ -2,14 +2,14 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
-use boreah::{Coverage, ExposedStep, Request, Step, reg_block};
+use boreah::{Coverage, Padding, Request, Step, reg_block};
 use core::mem::{align_of, offset_of, size_of};
 
 const N: usize = 2;
 type Counters = [u32; N + 1];
 
-#[reg_block(module = bank, read = Fetch, write = Store, cursor = Walk,
-            borrowed_cursor = Loan, step = Action, exposed_step = Event)]
+#[reg_block(module = bank, read = Fetch, write = Store,
+            step = Action, exposed_step = Event)]
 #[repr(C, align(8))]
 pub struct Bank {
     mode: u8,
@@ -50,7 +50,8 @@ fn every_subrange_matches_the_byte_map() {
             let len = end - pos;
             let mut automatic = [0; Bank::SIZE];
             let request = Request::read(pos, &mut automatic[..len]).unwrap();
-            let mut cursor: bank::Walk<'_> = bank::Block::access(request).with_padding_fill(0xec);
+            let mut cursor: boreah::Cursor<'_, bank::Block> =
+                bank::Block::access(request).with_padding_fill(0xec);
             while let Some(step) = cursor.next() {
                 let step: bank::Action<'_> = step;
                 let Step::Read(reg) = step else { panic!() };
@@ -74,14 +75,15 @@ fn every_subrange_matches_the_byte_map() {
                 .unwrap()
                 .track(&mut coverage)
                 .unwrap();
-            let cursor: bank::Loan<'_, '_> = Bank::access_with_scratch(request, &mut scratch);
+            let cursor: boreah::BorrowedCursor<'_, '_, Bank> =
+                Bank::access_with_scratch(request, &mut scratch);
             let mut exposed = cursor.expose_padding();
             let mut next = pos;
             while let Some(step) = exposed.next() {
                 let step: bank::Event<'_> = step;
                 match step {
-                    ExposedStep::Read(reg) => reg.fill(0),
-                    ExposedStep::Write(reg) => {
+                    Step::Read(reg) => reg.fill(0),
+                    Step::Write(reg) => {
                         let field = Bank::locate(next).unwrap();
                         assert_eq!(reg.field(), field);
                         if let bank::Store::Set(i, h) = reg {
@@ -98,7 +100,7 @@ fn every_subrange_matches_the_byte_map() {
                             next += 1;
                         }
                     }
-                    ExposedStep::WritePadding(h) => {
+                    Step::Padding(Padding::Write(h)) => {
                         let stop = end.min(if next < 4 { 4 } else { Bank::SIZE });
                         assert_eq!(h.block_range(), next..stop);
                         assert_eq!(h.bytes(), &model[next..stop]);
@@ -165,7 +167,7 @@ fn padding_only_and_restricted_maps() {
         .unwrap();
     let mut c = EmptyMap::access(req).expose_padding();
     let event: EmptyMapExposedStep<'_, u8> = c.next().unwrap();
-    let ExposedStep::ReadPadding(mut p) = event else {
+    let Step::Padding(Padding::Read(mut p)) = event else {
         panic!()
     };
     assert_eq!((p.block_offset(), p.len()), (2, 3));
@@ -230,11 +232,11 @@ fn opaque_layout_keeps_alignment_and_relative_names() {
         let mut child = sub_block::Block::access(part.request()).expose_padding();
         assert!(!child.has_remainder());
         match child.next().unwrap() {
-            ExposedStep::ReadPadding(p) => {
+            Step::Padding(Padding::Read(p)) => {
                 assert_eq!(p.block_range(), 15..16);
                 p.fill(3);
             }
-            ExposedStep::Read(sub_block::Read::Data(0, h)) => h.set(u16::from_ne_bytes([4, 5])),
+            Step::Read(sub_block::Read::Data(0, h)) => h.set(u16::from_ne_bytes([4, 5])),
             _ => panic!(),
         }
     }

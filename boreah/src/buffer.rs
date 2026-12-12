@@ -8,7 +8,9 @@ mod sealed {
 pub trait AccessIndex:
     sealed::Index + Copy + Eq + Ord + fmt::Debug + TryFrom<usize> + TryInto<usize>
 {
+    /// Add a byte count, returning `None` on overflow.
     fn checked_add_bytes(self, count: usize) -> Option<Self>;
+    /// Subtract a mapping origin, returning `None` on underflow.
     fn checked_sub(self, origin: Self) -> Option<Self>;
 }
 
@@ -27,7 +29,9 @@ indices!(u8, u16, u32, u64, usize);
 
 /// Storage whose length stays constant for the duration of the transfer.
 pub trait ByteBuffer {
+    /// Total number of bytes addressable in this backing.
     fn len(&self) -> usize;
+    /// Returns `true` when the backing holds zero bytes.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -35,11 +39,13 @@ pub trait ByteBuffer {
 
 /// Guest write storage. In-bounds copies must always succeed in full.
 pub trait ByteSource: ByteBuffer {
+    /// Copy `dst.len()` bytes starting at `offset` into `dst`.
     fn read_at(&self, offset: usize, dst: &mut [u8]);
 }
 
 /// Guest read storage. In-bounds copies must always succeed in full.
 pub trait ByteSink: ByteBuffer {
+    /// Copy all bytes from `src` into storage starting at `offset`.
     fn write_at(&mut self, offset: usize, src: &[u8]);
 }
 
@@ -78,14 +84,22 @@ impl<const N: usize> ByteSink for [u8; N] {
     }
 }
 
+/// Error returned when validating, tracking, or rebasing a [`Request`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestError {
+    /// Transfer length is zero.
     Empty,
+    /// Requested length exceeds the supplied buffer.
     ShortBuffer,
+    /// Buffer length does not fit in the index type `I`.
     LengthOverflow,
+    /// Last addressed byte overflows the index type `I`.
     AddressOverflow,
+    /// Coverage slice length differs from the request length.
     CoverageLengthMismatch,
+    /// Request already carries a coverage slice (including inherited coverage).
     AlreadyTracked,
+    /// Rebase origin exceeds the request offset.
     RebaseUnderflow,
 }
 impl fmt::Display for RequestError {
@@ -104,14 +118,26 @@ impl fmt::Display for RequestError {
 impl core::error::Error for RequestError {}
 
 /// Per-byte acknowledgments for a complete request, including forwarded bytes.
+#[derive(Debug)]
 pub struct Coverage<'a>(&'a mut [bool]);
 impl<'a> Coverage<'a> {
+    /// Wrap a caller-supplied flag slice for attaching via [`Request::track`].
     pub fn new(flags: &'a mut [bool]) -> Self {
         Self(flags)
     }
+    /// Number of bytes tracked by this coverage slice.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    /// Returns `true` when the coverage slice has length zero.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Returns `true` if every tracked byte has been marked handled.
     pub fn all_handled(&self) -> bool {
         self.first_unhandled().is_none()
     }
+    /// Index of the first unhandled byte in request order, if any.
     pub fn first_unhandled(&self) -> Option<usize> {
         self.0.iter().position(|b| !b)
     }
@@ -119,7 +145,9 @@ impl<'a> Coverage<'a> {
 
 /// Direction of a guest transfer and the corresponding storage borrow.
 pub enum Io<'a, D: ?Sized = [u8], S: ?Sized = [u8]> {
+    /// Destination for bytes supplied by the device.
     Read(&'a mut D),
+    /// Source of bytes written by the guest.
     Write(&'a S),
 }
 impl<D: ByteSink + ?Sized, S: ByteSource + ?Sized> Io<'_, D, S> {
@@ -171,7 +199,10 @@ impl<'a, B> View<'a, B> {
 }
 
 impl<D: ByteSink + ?Sized> View<'_, &mut D> {
-    pub fn put(self, bytes: &[u8]) {
+    // Preserve the array width for full register loads, even across a
+    // non-inlined call. Regions and partial loads still pass slices.
+    pub fn put(self, bytes: &(impl AsRef<[u8]> + ?Sized)) {
+        let bytes = bytes.as_ref();
         assert_eq!(bytes.len(), self.len);
         self.data.write_at(self.start, bytes);
         self.finish();
@@ -296,12 +327,15 @@ impl<'a, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> Request<'
             },
         })
     }
+    /// Starting byte offset relative to the current block.
     pub fn offset(&self) -> I {
         self.offset
     }
+    /// Nonzero transfer length in bytes.
     pub fn len(&self) -> I {
         index(self.view.len)
     }
+    /// Always `false`; validated requests are nonempty.
     pub fn is_empty(&self) -> bool {
         false
     }
@@ -349,7 +383,7 @@ pub(crate) fn index<I: AccessIndex>(n: usize) -> I {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Engine;
+    use crate::engine::{Direction, Engine};
 
     // Exercise the same failed conversion as a u64 bus on a 32-bit host.
     // This implementation is available only to the runtime's unit tests.
@@ -367,12 +401,12 @@ mod tests {
         let mut cursor = Engine::<(), _, _, _, _>::new(request, 32, []);
         assert!(cursor.has_remainder());
         assert!(cursor.all_handled());
+        let Direction::Write(mut writer) = cursor.direction() else {
+            panic!()
+        };
         assert!(
-            cursor
-                .advance(|_, remaining| {
-                    assert_eq!(remaining, 0);
-                    None
-                })
+            writer
+                .advance(|_, _| panic!("empty prefix reached the decoder"))
                 .is_none()
         );
         let rest = cursor.into_remainder().unwrap();

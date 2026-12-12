@@ -23,6 +23,33 @@ struct Regs {
 }
 
 #[test]
+fn borrowed_scratch_can_be_reused_for_the_remainder() -> Result<(), RequestError> {
+    fn access<'a, 's, B: boreah::RegBlock>(
+        request: Request<'a, u16>,
+        scratch: &'s mut B::Scratch,
+    ) -> boreah::BorrowedCursor<'a, 's, B, u16> {
+        B::access_with_scratch(request, scratch)
+    }
+
+    let mut dst = [0; 2];
+    let mut scratch = [0; Channel::SCRATCH_SIZE];
+    let mut first = access::<Channel>(Request::read(3u16, &mut dst)?, &mut scratch);
+    let Some(Step::Read(ChannelRead::Count(out))) = first.next() else {
+        panic!()
+    };
+    out.put_bytes(b"ab");
+    let rest = first.into_remainder().unwrap().rebase(4)?;
+    let mut next = access::<Channel>(rest, &mut scratch);
+    let Some(Step::Read(ChannelRead::Status(out))) = next.next() else {
+        panic!()
+    };
+    out.put_bytes(b"cd");
+    assert!(next.next().is_none());
+    assert_eq!(&dst, b"bc");
+    Ok(())
+}
+
+#[test]
 fn crossing_write_lends_exact_views_and_reports_skipped_child_bytes() -> Result<(), RequestError> {
     assert_eq!(Regs::SCRATCH_SIZE, 4);
     assert_eq!(Channel::SCRATCH_SIZE, 2);
@@ -489,7 +516,7 @@ fn formatting_reports_coordinates_without_access_or_acknowledgment() -> Result<(
     }
     assert!(matches!(
         chunk.next(),
-        Some(boreah::ExposedStep::Read(ChunkRead::Data(_)))
+        Some(boreah::Step::Read(ChunkRead::Data(_)))
     ));
     assert!(sink.calls.is_empty());
     Ok(())
@@ -517,5 +544,85 @@ fn repeated_tracking_never_resets_a_prefix_or_suffix() -> Result<(), RequestErro
     assert_eq!(tail.track(&mut second).err(), Some(AlreadyTracked));
     assert!(second.all_handled());
     assert_eq!(original, [true, true, false, false]);
+    Ok(())
+}
+
+#[test]
+fn handles_steps_and_cursors_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Request<'_>>();
+    assert_send_sync::<boreah::Cursor<'_, Regs>>();
+    assert_send_sync::<boreah::BorrowedCursor<'_, '_, Regs>>();
+    assert_send_sync::<RegsStep<'_>>();
+    assert_send_sync::<RegsExposedStep<'_>>();
+    assert_send_sync::<boreah::ReadTarget<'_, *const ()>>();
+    assert_send_sync::<boreah::WriteSource<'_, *const ()>>();
+    assert_send_sync::<boreah::ReadRegion<'_>>();
+    assert_send_sync::<boreah::WriteRegion<'_>>();
+    assert_send_sync::<boreah::ReadPadding<'_>>();
+    assert_send_sync::<boreah::WritePadding<'_>>();
+}
+
+#[test]
+fn coverage_metadata_debug_and_write_len() -> Result<(), RequestError> {
+    let mut empty = [];
+    let cov_empty = Coverage::new(&mut empty);
+    assert!(cov_empty.is_empty());
+    assert_eq!(cov_empty.len(), 0);
+
+    let mut flags = [false; 2];
+    let mut coverage = Coverage::new(&mut flags);
+    assert!(!coverage.is_empty());
+    assert_eq!(coverage.len(), 2);
+    assert!(format!("{coverage:?}").contains("Coverage"));
+
+    let src = [0x11, 0x22, 0x99, 0x88];
+    let mut cursor = Channel::access(Request::write_len(0u16, 2, &src)?.track(&mut coverage)?);
+    let Some(Step::Write(ChannelWrite::Status(input))) = cursor.next() else {
+        panic!()
+    };
+    assert_eq!(input.get().to_ne_bytes(), [0x11, 0x22]);
+    assert!(cursor.next().is_none());
+    assert!(coverage.all_handled());
+    Ok(())
+}
+
+#[test]
+fn lend_region_to_handler_with_a_shared_lifetime() -> Result<(), RequestError> {
+    struct Memory<'a>(&'a [u8]);
+
+    impl ByteBuffer for Memory<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+    impl ByteSource for Memory<'_> {
+        fn read_at(&self, offset: usize, dst: &mut [u8]) {
+            self.0.read_at(offset, dst);
+        }
+    }
+
+    // Each step must be able to shorten the lifetime of the borrowed source.
+    fn take<'a>(region: boreah::WriteRegion<'a, usize, [u8], Memory<'a>>) -> [u8; 2] {
+        let mut bytes = [0; 2];
+        region.copy_to(&mut bytes);
+        bytes
+    }
+
+    #[reg_block(write_only)]
+    #[repr(C)]
+    struct Port {
+        #[reg(indexed, region)]
+        data: [[u8; 2]; 2],
+    }
+
+    let bytes = *b"abcd";
+    let mem = Memory(&bytes);
+    let mut cursor = Port::access(Request::from_source(0usize, &mem)?);
+    let mut seen = Vec::new();
+    while let Some(Step::Write(PortWrite::Data(i, r))) = cursor.next() {
+        seen.push((i, take(r)));
+    }
+    assert_eq!(seen, [(0, *b"ab"), (1, *b"cd")]);
     Ok(())
 }

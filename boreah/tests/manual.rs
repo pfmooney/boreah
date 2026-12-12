@@ -3,7 +3,7 @@
 
 include!("../examples/device.rs");
 
-use boreah::{Coverage, ExposedStep};
+use boreah::{Coverage, Padding};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[reg_block(backed)]
@@ -268,8 +268,8 @@ struct Large {
 
 #[test]
 fn external_scratch_does_not_reserve_an_inline_array() {
-    assert!(size_of::<LargeBorrowedCursor<'_, '_>>() < Large::SCRATCH_SIZE);
-    assert!(size_of::<LargeCursor<'_>>() >= Large::SCRATCH_SIZE);
+    assert!(size_of::<boreah::BorrowedCursor<'_, '_, Large>>() < Large::SCRATCH_SIZE);
+    assert!(size_of::<boreah::Cursor<'_, Large>>() >= Large::SCRATCH_SIZE);
     let mut dst = [11; 2];
     let mut c = Large::access(Request::read(1usize, &mut dst).unwrap()).expose_padding();
     let event: Option<LargeExposedStep<'_>> = c.next();
@@ -307,12 +307,123 @@ fn caller_copy_contracts_are_checked() {
     assert!(
         catch_unwind(|| {
             let mut c = Commands::access(Request::write(7usize, &[0]).unwrap()).expose_padding();
-            if let Some(ExposedStep::WritePadding(mut p)) = c.next() {
+            if let Some(Step::Padding(Padding::Write(mut p))) = c.next() {
                 p.mark_handled(0..2);
             }
         })
         .is_err()
     );
+    assert!(
+        catch_unwind(|| {
+            let mut dst = [0; 1];
+            let mut c = Commands::access(Request::read(7usize, &mut dst).unwrap()).expose_padding();
+            if let Some(Step::Padding(Padding::Read(p))) = c.next() {
+                p.put_bytes(&[1, 2]);
+            }
+        })
+        .is_err()
+    );
+    assert!(
+        catch_unwind(|| {
+            let mut c = Commands::access(Request::write(7usize, &[1]).unwrap()).expose_padding();
+            if let Some(Step::Padding(Padding::Write(p))) = c.next() {
+                p.copy_to(&mut [0; 2]);
+            }
+        })
+        .is_err()
+    );
+    assert!(
+        catch_unwind(|| {
+            let mut dst = [0; 2];
+            let mut c = Rom::access(Request::read(0usize, &mut dst).unwrap());
+            if let Some(Step::Read(RomRead::Bytes(r))) = c.next() {
+                r.put_bytes(&[1]);
+            }
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn padding_and_region_exact_copies_update_coverage() -> Result<(), RequestError> {
+    let mut dst = [0; 2];
+    let mut flags = [false; 2];
+    let mut cov = Coverage::new(&mut flags);
+    let mut c = Rom::access(Request::read(1usize, &mut dst)?.track(&mut cov)?);
+    let Some(Step::Read(RomRead::Bytes(r))) = c.next() else {
+        panic!()
+    };
+    r.put_bytes(b"xy");
+    assert!(c.next().is_none() && cov.all_handled());
+    assert_eq!(&dst, b"xy");
+
+    let mut dst = [0; 1];
+    let mut flags = [false; 1];
+    let mut cov = Coverage::new(&mut flags);
+    let mut c =
+        Commands::access(Request::read(7usize, &mut dst)?.track(&mut cov)?).expose_padding();
+    let Some(Step::Padding(Padding::Read(p))) = c.next() else {
+        panic!()
+    };
+    p.put_bytes(&[0x42]);
+    assert!(c.next().is_none() && cov.all_handled());
+    assert_eq!(dst, [0x42]);
+
+    let mut flags = [false; 1];
+    let mut cov = Coverage::new(&mut flags);
+    let mut c =
+        Commands::access(Request::write(7usize, &[0x99])?.track(&mut cov)?).expose_padding();
+    let Some(Step::Padding(Padding::Write(p))) = c.next() else {
+        panic!()
+    };
+    let mut out = [0; 1];
+    p.copy_to(&mut out);
+    assert!(c.next().is_none() && cov.all_handled());
+    assert_eq!(out, [0x99]);
+    Ok(())
+}
+
+#[reg_block]
+#[repr(C)]
+struct Gapped {
+    mode: u8,
+    data: u16,
+}
+
+#[test]
+fn padding_configuration_applies_to_unvisited_spans() {
+    let mut dst = [0; 4];
+    let mut c = Gapped::access(Request::read(0usize, &mut dst).unwrap());
+    let Some(Step::Read(GappedRead::Mode(out))) = c.next() else {
+        panic!()
+    };
+    out.set(1);
+    let mut c = c.with_padding_fill(0xff);
+    let Some(Step::Read(GappedRead::Data(out))) = c.next() else {
+        panic!()
+    };
+    out.set(u16::from_ne_bytes([2, 3]));
+    assert!(c.next().is_none());
+    assert_eq!(dst, [1, 0xff, 2, 3]);
+
+    let mut dst = [0; 4];
+    let mut c = Gapped::access(Request::read(0usize, &mut dst).unwrap());
+    let Some(Step::Read(GappedRead::Mode(out))) = c.next() else {
+        panic!()
+    };
+    out.set(1);
+    let mut c = c.expose_padding();
+    let Some(Step::Padding(Padding::Read(p))) = c.next() else {
+        panic!()
+    };
+    assert_eq!(p.block_range(), 1..2);
+    p.fill(0xee);
+    let Some(Step::Read(GappedRead::Data(out))) = c.next() else {
+        panic!()
+    };
+    out.fill(4);
+    assert!(c.next().is_none());
+    assert_eq!(dst, [1, 0xee, 4, 4]);
 }
 
 #[repr(transparent)]
@@ -408,4 +519,43 @@ fn opposite_overrides_and_mixed_handle_acknowledgments() {
     }
     assert!(c.next().is_none() && c.all_handled());
     assert_eq!(dst, [1, 1, 1, 1, 0, 0, 1, 1, 1]);
+}
+
+#[test]
+fn is_rmw_distinguishes_merge_from_partial_and_full_guest_reads() -> Result<(), RequestError> {
+    #[reg_block]
+    #[repr(C)]
+    struct Events {
+        pending: u16,
+    }
+
+    let mut pending = u16::from_ne_bytes(*b"ab");
+    let mut flags = [false; 1];
+    let mut coverage = Coverage::new(&mut flags);
+    let mut c = Events::access(Request::write(1usize, b"c")?.track(&mut coverage)?);
+    let Some(Step::Read(EventsRead::Pending(out))) = c.next() else {
+        panic!()
+    };
+    assert!(out.is_rmw());
+    out.set(pending);
+    assert!(!c.all_handled());
+    let Some(Step::Write(EventsWrite::Pending(input))) = c.next() else {
+        panic!()
+    };
+    pending = input.get();
+    assert_eq!(pending.to_ne_bytes(), *b"ac");
+    assert!(c.next().is_none() && coverage.all_handled());
+
+    for len in [1, 2] {
+        let mut dst = [0; 2];
+        let mut c = Events::access(Request::read_len(0usize, len, &mut dst)?);
+        let Some(Step::Read(EventsRead::Pending(out))) = c.next() else {
+            panic!()
+        };
+        assert!(!out.is_rmw());
+        out.set(pending);
+        assert!(c.next().is_none());
+        assert_eq!(&dst[..len], &b"ac"[..len]);
+    }
+    Ok(())
 }

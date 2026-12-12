@@ -1,78 +1,122 @@
 //! Generate exactly the variants a consumer can observe.
 
-use crate::{Config, Field};
+use crate::{Access, Config, Field, Handling};
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 
 pub fn generate(cfg: &Config) -> TokenStream {
-    let read = direction(cfg, true);
-    let write = direction(cfg, false);
+    let read = direction(cfg, Access::Read);
+    let write = direction(cfg, Access::Write);
     let notify = cfg.backed.then(|| notifications(cfg));
     let aliases = aliases(cfg);
     quote!(#read #write #notify #aliases)
 }
 
-pub fn parameters(defaults: bool) -> TokenStream {
-    let index = defaults.then(|| quote!(= usize));
-    let bytes = defaults.then(|| quote!(= [u8]));
-    quote!(__I: ::boreah::AccessIndex #index,
-        __D: ::boreah::ByteSink + ?::core::marker::Sized #bytes,
-        __S: ::boreah::ByteSource + ?::core::marker::Sized #bytes)
+pub fn parameters(rt: &TokenStream, defaults: bool) -> TokenStream {
+    let index = defaults.then(|| quote!(= ::core::primitive::usize));
+    let bytes = defaults.then(|| quote!(= [::core::primitive::u8]));
+    quote!(
+        __I: #rt::AccessIndex #index,
+        __D: #rt::ByteSink + ?::core::marker::Sized #bytes,
+        __S: #rt::ByteSource + ?::core::marker::Sized #bytes
+    )
 }
 
-fn direction(cfg: &Config, read: bool) -> TokenStream {
+pub fn alias_defaults() -> TokenStream {
+    quote!(
+        __I = ::core::primitive::usize,
+        __D = [::core::primitive::u8],
+        __S = [::core::primitive::u8]
+    )
+}
+
+fn direction(cfg: &Config, dir: Access) -> TokenStream {
+    let rt = &cfg.runtime;
     let vis = cfg.visibility();
     let field = &cfg.names.field;
-    let name = if read {
-        &cfg.names.read
-    } else {
-        &cfg.names.write
+    let name = cfg.names.access(dir);
+    let entries: Vec<_> = cfg.manual(dir).collect();
+    let (description, method_doc, method, args, call) = match dir {
+        Access::Read => (
+            "Manual reads, including the first phase of partial read-modify-write operations.",
+            "Supply a repeated byte for the entire value or requested region.",
+            quote!(fill),
+            quote!(, __byte: ::core::primitive::u8),
+            quote!(__handle.fill(__byte)),
+        ),
+        Access::Write => (
+            "Manual writes, with a complete register value or the requested part of a region.",
+            "Acknowledge the write without applying it to the device.",
+            quote!(ignore),
+            quote!(),
+            quote!(__handle.ignore()),
+        ),
     };
-    let mut variants = Vec::new();
-    let mut fields = Vec::new();
-    let mut indices = Vec::new();
-    let mut debug = Vec::new();
-    let mut actions = Vec::new();
-    let (method, args, call) = if read {
-        (quote!(fill), quote!(, byte: u8), quote!(handle.fill(byte)))
-    } else {
-        (quote!(ignore), quote!(), quote!(handle.ignore()))
-    };
-    for (f, variant) in cfg.manual(read) {
+
+    let variants = entries.iter().map(|&(f, variant)| {
         let value = cfg.value_type(f);
         // Attribute the public payload to the source type so that rustc reports
         // private_interfaces even across an external macro expansion.
         let span = f.ty.span();
-        let handle = match (f.region, read) {
-            (true, true) => quote_spanned!(span=> ::boreah::ReadRegion<'a, __I, __D, __S>),
-            (true, false) => quote_spanned!(span=> ::boreah::WriteRegion<'a, __I, __D, __S>),
-            (false, true) => quote_spanned!(span=> ::boreah::ReadTarget<'a, #value, __D, __I, __S>),
-            (false, false) => {
-                quote_spanned!(span=> ::boreah::WriteSource<'a, #value, __S, __I, __D>)
+        let rt: TokenStream = rt
+            .clone()
+            .into_iter()
+            .map(|mut token| {
+                token.set_span(span);
+                token
+            })
+            .collect();
+        let handle = match (f.handling, dir) {
+            (Handling::Region, Access::Read) => {
+                quote_spanned!(span=> #rt::ReadRegion<'a, __I, __D, __S>)
             }
+            (Handling::Region, Access::Write) => {
+                quote_spanned!(span=> #rt::WriteRegion<'a, __I, __D, __S>)
+            }
+            (Handling::ManualWhole { .. }, Access::Read) => {
+                quote_spanned!(span=> #rt::ReadTarget<'a, #value, __I, __D, __S>)
+            }
+            (Handling::ManualWhole { .. }, Access::Write) => {
+                quote_spanned!(span=> #rt::WriteSource<'a, #value, __I, __D, __S>)
+            }
+            (Handling::Backed { .. }, _) => unreachable!("manual entries exclude backed fields"),
         };
-        let docs = &f.docs;
+        let docs = f.variant_docs();
+        let index = f.indexed.then(|| quote!(::core::primitive::usize,));
+        quote!(#docs #variant(#index #handle))
+    });
+    let fields = entries.iter().map(|&(f, variant)| {
         let id = &f.name;
-        let index = f.indexed.then(|| quote!(usize,));
-        let binding = f.indexed.then(|| quote!(index,));
-        let index_debug = f.indexed.then(|| quote!(.field("index", index)));
-        variants.push(quote!(#(#docs)* #variant(#index #handle)));
-        fields.push(quote!(Self::#variant(..) => #field::#id));
-        indices.push(if f.indexed {
-            quote!(Self::#variant(index, _) => ::core::option::Option::Some(*index))
+        quote!(Self::#variant(..) => #field::#id)
+    });
+    let indices = entries.iter().map(|&(f, variant)| {
+        if f.indexed {
+            quote!(Self::#variant(__index, _) => ::core::option::Option::Some(*__index))
         } else {
             quote!(Self::#variant(_) => ::core::option::Option::None)
-        });
-        debug.push(quote!(Self::#variant(#binding handle) =>
-            fmt.debug_struct(::core::stringify!(#variant)) #index_debug .field("handle", handle).finish()));
-        actions.push(quote!(Self::#variant(.., handle) => #call));
-    }
-    let (decl, generics, usage, by_ref) = if variants.is_empty() {
+        }
+    });
+    let debug = entries.iter().map(|&(f, variant)| {
+        let binding = f.indexed.then(|| quote!(__index,));
+        let index_debug = f.indexed.then(|| quote!(.field("index", __index)));
+        quote! {
+            Self::#variant(#binding __handle) => __fmt
+                .debug_struct(::core::stringify!(#variant))
+                #index_debug
+                .field("handle", __handle)
+                .finish()
+        }
+    });
+    let actions = entries
+        .iter()
+        .map(|&(_, variant)| quote!(Self::#variant(.., __handle) => #call));
+
+    let (decl, generics, usage, by_ref) = if entries.is_empty() {
         (quote!(), quote!(), quote!(), quote!(*self))
     } else {
-        let defaults = parameters(true);
-        let params = parameters(false);
+        let defaults = parameters(rt, true);
+        let params = parameters(rt, false);
         (
             quote!(<'a, #defaults>),
             quote!(<'a, #params>),
@@ -81,24 +125,31 @@ fn direction(cfg: &Config, read: bool) -> TokenStream {
         )
     };
     quote! {
+        #[doc = #description]
         #[must_use]
         #vis enum #name #decl { #(#variants,)* }
 
         impl #generics #name #usage {
+            /// Identify the field without consuming its handle.
             pub const fn field(&self) -> #field { match #by_ref { #(#fields,)* } }
-            pub const fn index(&self) -> ::core::option::Option<usize> { match #by_ref { #(#indices,)* } }
+            /// Return the zero-based array index for an indexed field, or `None`.
+            pub const fn index(&self) -> ::core::option::Option<::core::primitive::usize> { match #by_ref { #(#indices,)* } }
+            #[doc = #method_doc]
             pub fn #method(self #args) { match self { #(#actions,)* } }
         }
         impl #generics ::core::fmt::Debug for #name #usage {
-            fn fmt(&self, fmt: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            fn fmt(&self, __fmt: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 match #by_ref { #(#debug,)* }
             }
         }
     }
 }
 
-pub fn notification(f: &Field, read: bool) -> Ident {
-    let suffix = if read { "Read" } else { "Written" };
+pub fn notification(f: &Field, dir: Access) -> Ident {
+    let suffix = match dir {
+        Access::Read => "Read",
+        Access::Write => "Written",
+    };
     format_ident!("{}{}", f.name, suffix)
 }
 
@@ -106,65 +157,79 @@ fn notifications(cfg: &Config) -> TokenStream {
     let vis = cfg.visibility();
     let field = &cfg.names.field;
     let name = &cfg.names.notify;
-    let mut variants = Vec::new();
-    let mut fields = Vec::new();
-    let mut indices = Vec::new();
-    for f in &cfg.fields {
-        for (read, enabled) in [(true, f.notify_read), (false, f.notify_write)] {
-            if !enabled {
-                continue;
-            }
-            let variant = notification(f, read);
-            let docs = &f.docs;
-            let id = &f.name;
-            let payload = f.indexed.then(|| quote!((usize)));
-            let wildcard = f.indexed.then(|| quote!((_)));
-            variants.push(quote!(#(#docs)* #variant #payload));
-            fields.push(quote!(Self::#variant #wildcard => #field::#id));
-            indices.push(if f.indexed {
-                quote!(Self::#variant(index) => ::core::option::Option::Some(index))
-            } else {
-                quote!(Self::#variant => ::core::option::Option::None)
-            });
+    let entries: Vec<_> = cfg
+        .fields
+        .iter()
+        .flat_map(|f| {
+            [Access::Read, Access::Write]
+                .into_iter()
+                .filter(|&dir| f.notifies(dir))
+                .map(move |dir| (f, notification(f, dir)))
+        })
+        .collect();
+    let variants = entries.iter().map(|(f, variant)| {
+        let docs = f.variant_docs();
+        let payload = f.indexed.then(|| quote!((::core::primitive::usize)));
+        quote!(#docs #variant #payload)
+    });
+    let fields = entries.iter().map(|(f, variant)| {
+        let id = &f.name;
+        let wildcard = f.indexed.then(|| quote!((_)));
+        quote!(Self::#variant #wildcard => #field::#id)
+    });
+    let indices = entries.iter().map(|(f, variant)| {
+        if f.indexed {
+            quote!(Self::#variant(__index) => ::core::option::Option::Some(__index))
+        } else {
+            quote!(Self::#variant => ::core::option::Option::None)
         }
-    }
+    });
     quote! {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        /// Completed automatic accesses that requested a notification.
+        /// A partial write produces only a write notification.
+        #[derive(
+            ::core::clone::Clone,
+            ::core::marker::Copy,
+            ::core::fmt::Debug,
+            ::core::cmp::Eq,
+            ::core::cmp::PartialEq
+        )]
         #vis enum #name { #(#variants,)* }
         impl #name {
+            /// Identify the field just read or written.
             pub const fn field(self) -> #field { match self { #(#fields,)* } }
-            pub const fn index(self) -> ::core::option::Option<usize> { match self { #(#indices,)* } }
+            /// Return the zero-based array index for an indexed field, or `None`.
+            pub const fn index(self) -> ::core::option::Option<::core::primitive::usize> { match self { #(#indices,)* } }
         }
     }
 }
 
 fn aliases(cfg: &Config) -> TokenStream {
+    let rt = &cfg.runtime;
     let vis = cfg.visibility();
     let names = &cfg.names;
     let step = &names.step;
     let exposed = &names.exposed_step;
-    let access = |name: &Ident, read| {
-        let args = cfg.manual(read).next().map(|_| quote!(<'a, __I, __D, __S>));
+    let access = |dir| {
+        let name = names.access(dir);
+        let args = cfg.manual(dir).next().map(|_| quote!(<'a, __I, __D, __S>));
         quote!(#name #args)
     };
-    let read = access(&names.read, true);
-    let write = access(&names.write, false);
-    let notify = &names.notify;
-    let params = cfg
-        .has_handles()
-        .then(|| quote!(<'a, __I = usize, __D = [u8], __S = [u8]>));
-    let (plain, padded, types) = if cfg.backed {
-        (
-            quote!(BackedStep),
-            quote!(ExposedBackedStep),
-            quote!(#read, #write, #notify),
-        )
+    let read = access(Access::Read);
+    let write = access(Access::Write);
+    let notify = if cfg.backed {
+        let name = &names.notify;
+        quote!(#name)
     } else {
-        (quote!(Step), quote!(ExposedStep), quote!(#read, #write))
+        quote!(::core::convert::Infallible)
     };
+    let defaults = alias_defaults();
+    let params = cfg.has_handles().then(|| quote!(<'a, #defaults>));
     quote! {
-        #vis type #step #params = ::boreah::#plain<#types>;
-        #vis type #exposed<'a, __I = usize, __D = [u8], __S = [u8]> =
-            ::boreah::#padded<'a, #types, __I, __D, __S>;
+        /// One operation yielded with automatic padding handling.
+        #vis type #step #params = #rt::Step<#read, #write, #notify>;
+        /// One operation yielded after calling `expose_padding()`.
+        #vis type #exposed<'a, #defaults> =
+            #rt::Step<#read, #write, #notify, #rt::Padding<'a, __I, __D, __S>>;
     }
 }

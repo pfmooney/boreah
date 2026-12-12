@@ -5,7 +5,9 @@ mod sealed {
 
 /// The outer dimension of an indexed register array, including type aliases.
 pub trait RegisterArray: sealed::Array {
+    /// Type of one independently addressed element.
     type Element;
+    /// Number of elements in the outer dimension.
     const COUNT: usize;
 }
 
@@ -14,8 +16,9 @@ impl<T, const N: usize> RegisterArray for [T; N] {
     const COUNT: usize = N;
 }
 
-/// Fixed-size byte storage used for conversions.
+/// Fixed-size byte storage used for conversions and cursor scratch.
 pub trait ByteArray: sealed::Array + AsRef<[u8]> + AsMut<[u8]> + Sized {
+    /// Return an array with every byte initialized to `0`.
     fn zeroed() -> Self;
 }
 
@@ -31,8 +34,11 @@ impl<const N: usize> ByteArray for [u8; N] {
 /// must be accepted and round-trip unchanged, including after partial writes.
 /// Integers use native byte order.
 pub trait RegisterValue: Sized {
+    /// Fixed-size address-order byte array matching `size_of::<Self>()`.
     type Bytes: ByteArray;
+    /// Decode a value from address-order bytes without panicking.
     fn from_bytes(bytes: Self::Bytes) -> Self;
+    /// Encode this value into address-order bytes without panicking.
     fn to_bytes(self) -> Self::Bytes;
 }
 
