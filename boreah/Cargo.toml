@@ -1,0 +1,15 @@
+[package]
+name = "boreah"
+version.workspace = true
+edition.workspace = true
+description = "Byte-oriented register block emulation"
+
+[dependencies]
+boreah-macros = { version = "0.1.0", path = "../boreah-macros" }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "access"
+harness = false
