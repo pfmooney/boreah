@@ -118,6 +118,49 @@ impl fmt::Display for RequestError {
 impl core::error::Error for RequestError {}
 
 /// Per-byte acknowledgments for a complete request, including forwarded bytes.
+///
+/// [`Request::track`] clears one flag per byte. Automatic transfers (including
+/// ignored writes and filled reads) mark their bytes handled. For a manual
+/// access, supply or consume the value, or explicitly acknowledge a write
+/// with [`ignore`](crate::WriteSource::ignore). Dropping a handle leaves
+/// its bytes unmarked. The read phase of a read-modify-write marks no bytes.
+/// The requested bytes count once you handle the dependent write.
+///
+/// Borrowing a region or padding slice with [`bytes()`](crate::WriteRegion::bytes)
+/// or [`bytes_mut()`](crate::ReadRegion::bytes_mut) leaves coverage unchanged.
+/// Call [`mark_handled(range)`](crate::ReadRegion::mark_handled) with a range
+/// relative to the start of that slice. Without tracking, `all_handled()` on
+/// cursors and spans always returns `true`.
+///
+/// # Tracking a read across two mappings
+///
+/// [`Cursor::all_handled`](crate::Cursor::all_handled) covers only the bytes
+/// inside its block. Forward the remainder to the second page and check the
+/// original coverage to verify the entire read.
+///
+/// ```
+/// use boreah::{Coverage, Request, reg_block};
+///
+/// #[reg_block(backed)]
+/// #[repr(C)]
+/// struct Page { bytes: [u8; 4] }
+///
+/// let mut first = Page { bytes: *b"abcd" };
+/// let mut second = Page { bytes: *b"efgh" };
+/// let mut dst = [0; 3];
+/// let mut flags = [false; 3];
+/// let mut coverage = Coverage::new(&mut flags);
+/// let request = Request::read(3usize, &mut dst)?.track(&mut coverage)?;
+///
+/// let mut cursor = Page::access(request);
+/// cursor.apply(&mut first);
+/// assert!(cursor.all_handled()); // Just the byte in the first page.
+/// let rest = cursor.into_remainder().unwrap().rebase(Page::SIZE)?;
+/// Page::access(rest).apply(&mut second);
+/// assert!(coverage.all_handled()); // All three bytes.
+/// assert_eq!(&dst, b"def");
+/// # Ok::<_, boreah::RequestError>(())
+/// ```
 #[derive(Debug)]
 pub struct Coverage<'a>(&'a mut [bool]);
 impl<'a> Coverage<'a> {
@@ -227,6 +270,17 @@ impl<S: ByteSource + ?Sized> View<'_, &S> {
 
 /// A nonempty, address-checked transfer. A cursor can forward a suffix
 /// without copying either the backing storage or its coverage.
+///
+/// Use [`Self::read`] or [`Self::write`] for a whole slice, or [`Self::read_len`]
+/// or [`Self::write_len`] for a prefix of a staging buffer. The offset selects
+/// the [`AccessIndex`] type `I` (`u8`, `u16`, `u32`, `u64` or `usize`). The length
+/// and last addressed byte must both fit in `I`. This check is independent of
+/// the block size. Use [`Cursor::has_remainder`](crate::Cursor::has_remainder)
+/// to check containment before any transfers take place.
+///
+/// For custom buffers, implement [`ByteBuffer`] and either [`ByteSink`] for
+/// guest reads or [`ByteSource`] for guest writes. Construct the request
+/// with [`Self::from_sink`], [`Self::from_source`] or [`Self::new`].
 pub struct Request<
     'a,
     I: AccessIndex = usize,

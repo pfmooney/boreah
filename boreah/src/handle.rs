@@ -43,6 +43,39 @@ impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> ReadTarget
     /// Supply the old value as usual, but skip side effects specific to guest
     /// reads, such as clearing a pending interrupt. Dropping this target
     /// without supplying a value also skips the dependent write.
+    ///
+    /// ```
+    /// use boreah::ReadTarget;
+    ///
+    /// fn read_pending(pending: &mut u16, out: ReadTarget<'_, u16>) {
+    ///     let merging = out.is_rmw();
+    ///     out.set(*pending);
+    ///     if !merging {
+    ///         *pending = 0;
+    ///     }
+    /// }
+    /// # use boreah::{reg_block, Request, Step};
+    /// # #[reg_block]
+    /// # #[repr(C)]
+    /// # struct Events { pending: u16 }
+    /// # let mut pending = u16::from_ne_bytes([1, 2]);
+    /// # let mut dst = [0; 2];
+    /// # for request in [Request::write(1usize, &[3])?, Request::read(0, &mut dst)?] {
+    /// #     let mut cursor = Events::access(request);
+    /// #     while let Some(step) = cursor.next() {
+    /// #         match step {
+    /// #             Step::Read(EventsRead::Pending(out)) => read_pending(&mut pending, out),
+    /// #             Step::Write(EventsWrite::Pending(input)) => {
+    /// #                 assert_eq!(pending.to_ne_bytes(), [1, 2]);
+    /// #                 pending = input.get();
+    /// #             }
+    /// #         }
+    /// #     }
+    /// # }
+    /// # assert_eq!(dst, [1, 3]);
+    /// # assert_eq!(pending, 0);
+    /// # Ok::<_, boreah::RequestError>(())
+    /// ```
     pub fn is_rmw(&self) -> bool {
         matches!(self.target, Target::Merge(..))
     }
@@ -95,6 +128,33 @@ pub(crate) enum Source<'a, S: ?Sized> {
 }
 
 /// Consume or acknowledge a complete field write.
+///
+/// For a partial write to a read-write field, [`Self::get`] normally returns
+/// the incoming bytes merged with the old value. For a write-one-to-clear
+/// mask, use `partial_write = "zero"` so bits outside the request stay
+/// clear in the mask. The same register can report status on reads.
+///
+/// ```
+/// use boreah::{Request, Step, reg_block};
+///
+/// #[reg_block]
+/// #[repr(C)]
+/// struct Interrupts {
+///     #[reg(partial_write = "zero", read_name = Status, write_name = Clear)]
+///     pending: u16,
+/// }
+///
+/// let mut flags = u16::MAX;
+/// let mut cursor = Interrupts::access(Request::write(1usize, &[0x0f])?);
+/// while let Some(step) = cursor.next() {
+///     match step {
+///         Step::Read(InterruptsRead::Status(out)) => out.set(flags),
+///         Step::Write(InterruptsWrite::Clear(input)) => flags &= !input.get(),
+///     }
+/// }
+/// assert_eq!(flags.to_ne_bytes(), [0xff, 0xf0]);
+/// # Ok::<_, boreah::RequestError>(())
+/// ```
 #[must_use]
 pub struct WriteSource<
     'a,

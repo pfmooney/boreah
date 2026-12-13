@@ -1,343 +1,378 @@
-//! Boreah splits a byte-addressed bus request into operations on a device's
-//! registers. A guest can start halfway through a register, cross padding,
-//! or touch several registers with one transfer. Describe the address map
-//! once with [`#[reg_block]`](reg_block). Rust computes offsets and sizes
-//! for the target, and your handler decides what each access does.
+//! Boreah helps you emulate the registers of a virtual device.
 //!
-//! The runtime uses `core`, needs no allocator, and never casts the guest's
-//! bytes to a Rust struct. Use **manual** fields to model device behavior,
-//! **backed** fields for ordinary storage, and **regions** to forward byte
-//! ranges to another handler.
+//! Emulating a write to a single, naturally aligned register is often
+//! straightforward. What if the guest starts a write halfway through that
+//! register and ends in a read-only neighbor? The device has to preserve
+//! the untouched bytes, ignore the protected ones, and apply any side
+//! effects in the right order. Repeating that logic for every device makes
+//! handlers longer and mistakes harder to spot.
 //!
-//! # A write across two registers
+//! Describe the register layout once and Boreah splits each bus
+//! request at register boundaries, enforces access permissions, and handles
+//! partial values. Your device code decides what each register means, where
+//! state lives, and when to take locks or trigger side effects.
 //!
-//! A guest writes two bytes at offset 1. The first byte replaces the second
-//! byte of `control`. The second lands in the read-only `status` register.
-//! The device should preserve the untouched byte of `control` and ignore
-//! the write to `status`.
+//! Rust computes field offsets and sizes at compile time. The generated code
+//! uses static dispatch and builds no register map at runtime. Boreah is
+//! `no_std`, needs no allocator, and never casts guest bytes to a Rust struct.
+//!
+//! # How it works
+//!
+//! 1. Describe a **register block** with [`#[reg_block]`](reg_block) on a
+//!    `#[repr(C)]` struct. The struct can serve purely as an address map.
+//! 2. Pass a [`Request`] (a read or write, byte offset, and borrowed buffer)
+//!    to the generated `Block::access` method.
+//! 3. Drive the resulting [`Cursor`] in address order. It handles automatic
+//!    accesses itself and yields a [`Step`] whenever it needs your code.
+//!
+//! Choose how to handle each field. You can mix all three in one block.
+//!
+//! | Handling | Device responsibility |
+//! | --- | --- |
+//! | Manual (default with `#[reg_block]`) | Supply a value on reads and interpret incoming writes. |
+//! | Backed (default with `#[reg_block(backed)]`) | Provide an instance for automatic loads and stores, optionally with notifications. |
+//! | Region | Process the requested bytes directly or forward them to a child device. |
+//!
+//! # Two registers from a virtio queue
+//!
+//! In the legacy virtio PCI header, the guest accesses the selected queue's
+//! address as a 32-bit page frame number (PFN). The next register holds
+//! the queue size. The device can keep a byte address in its own `Queue`
+//! and convert to and from 4 KiB pages only when the guest accesses the PFN.
+//!
+//! Here we handle just those six bytes, using offsets relative to the
+//! start of the pair. `packed` prevents trailing padding. This excerpt
+//! assumes a little-endian host and an in-bounds request.
 //!
 //! ```
-//! use boreah::{reg_block, Request, Step};
+//! use boreah::{Request, Step, reg_block};
 //!
 //! #[reg_block]
-//! #[repr(C)]
-//! struct Port {
-//!     control: u16,
+//! #[repr(C, packed)]
+//! struct QueueRegs {
+//!     pfn: u32,
 //!     #[reg(read_only)]
-//!     status: u16,
+//!     size: u16,
 //! }
 //!
-//! let mut control = u16::from_ne_bytes([1, 2]);
-//! let status = 7u16;
-//! let mut cursor = Port::access(Request::write(1usize, &[3, 4])?);
-//! assert!(!cursor.has_remainder());
+//! struct Queue { address: u64, size: u16 }
 //!
-//! while let Some(step) = cursor.next() {
-//!     match step {
-//!         Step::Read(PortRead::Control(out)) => out.set(control),
-//!         Step::Read(PortRead::Status(out)) => out.set(status),
-//!         Step::Write(PortWrite::Control(input)) => control = input.get(),
-//!     }
-//! }
-//! assert_eq!(control.to_ne_bytes(), [1, 3]);
-//! # Ok::<_, boreah::RequestError>(())
-//! ```
-//!
-//! The struct describes the layout. In manual mode you can keep state anywhere.
-//! The macro generates `PortRead` and `PortWrite` with only the variants
-//! your handler can receive. Here the cursor first asks for the old `control`
-//! value, then offers the merged value. The final `next()` handles the ignored
-//! write and returns `None`. There is no `PortWrite::Status` arm.
-//!
-//! **Drive the cursor to `None`.** Each step borrows it until the handle is
-//! consumed or dropped. Construction and queries do no I/O. Stopping early
-//! preserves completed transfers and leaves later bytes untouched.
-//!
-//! # Partial accesses and read side effects
-//!
-//! Whole-field handles always represent a complete value. A partial guest
-//! read copies only the requested bytes to the guest. A full write supplies
-//! the incoming value directly. A partial write defaults to read-modify-write
-//! (RMW). Skipping the initial read also suppresses the dependent write.
-//!
-//! For a register that clears on read, use [`ReadTarget::is_rmw`] to avoid
-//! clearing state while obtaining the old value for a write.
-//!
-//! ```
-//! use boreah::{reg_block, Request, Step};
-//!
-//! #[reg_block]
-//! #[repr(C)]
-//! struct Events { pending: u16 }
-//!
-//! fn handle(pending: &mut u16, request: Request<'_>) {
-//!     let mut cursor = Events::access(request);
-//!     assert!(!cursor.has_remainder());
-//!     while let Some(step) = cursor.next() {
-//!         match step {
-//!             Step::Read(EventsRead::Pending(out)) => {
-//!                 let merging = out.is_rmw();
-//!                 out.set(*pending);
-//!                 if !merging {
-//!                     *pending = 0;
+//! impl Queue {
+//!     fn access(&mut self, request: Request<'_>) {
+//!         let mut cursor = QueueRegs::access(request);
+//!         while let Some(step) = cursor.next() {
+//!             match step {
+//!                 Step::Read(QueueRegsRead::Pfn(out)) => {
+//!                     out.set((self.address >> 12) as u32);
+//!                 }
+//!                 Step::Read(QueueRegsRead::Size(out)) => out.set(self.size),
+//!                 Step::Write(QueueRegsWrite::Pfn(input)) => {
+//!                     self.address = u64::from(input.get()) << 12;
 //!                 }
 //!             }
-//!             Step::Write(EventsWrite::Pending(input)) => *pending = input.get(),
 //!         }
 //!     }
 //! }
-//!
-//! let mut pending = u16::from_ne_bytes([1, 2]);
-//! handle(&mut pending, Request::write(1, &[3])?);
-//! assert_eq!(pending.to_ne_bytes(), [1, 3]);
-//! let mut dst = [0; 2];
-//! handle(&mut pending, Request::read(0, &mut dst)?);
-//! assert_eq!(dst, [1, 3]);
-//! assert_eq!(pending, 0);
+//! # assert_eq!(QueueRegs::SIZE, 6);
+//! # let mut queue = Queue { address: 0x3000, size: 256 };
+//! # queue.access(Request::write(3, &[0xaa, 0xbb])?);
+//! # let mut expected = 3u32.to_ne_bytes();
+//! # expected[3] = 0xaa;
+//! # assert_eq!(queue.address, u64::from(u32::from_ne_bytes(expected)) << 12);
+//! # let mut size = [0; 2];
+//! # queue.access(Request::read(4, &mut size)?);
+//! # assert_eq!(size, 256u16.to_ne_bytes());
 //! # Ok::<_, boreah::RequestError>(())
 //! ```
 //!
-//! For a write-one-to-clear mask, `#[reg(partial_write = "zero")]` skips
-//! the initial read and zeroes all untouched bytes. The handler can then
-//! apply `flags &= !input.get()` without clearing unrelated flags.
+//! On a read, `out.set(...)` supplies the register value. On a write,
+//! `input.get()` returns the incoming value. The macro generates `QueueRegsRead`
+//! and `QueueRegsWrite` with exactly the operations the handler can receive.
+//! Rust checks that the match covers them all.
 //!
-//! [`RegisterValue`] provides typed `set` and `get`. Fixed-width integers
-//! use native byte order and `[u8; N]` uses address order. Implement the
-//! trait on a newtype for an explicit byte order. Manual fields also support
-//! exact-width `put_bytes` and `copy_to` without a trait implementation.
+//! ## A write across both registers
 //!
-//! # Stored registers and notifications
+//! Consider `Request::write(3, &[0xaa, 0xbb])`. The write touches the
+//! last byte of `pfn` and the first byte of `size`. To preserve the other
+//! three bytes of `pfn`, the cursor starts with a **read**.
 //!
-//! Use `#[reg_block(backed)]` to let Boreah access `Copy + RegisterValue`
-//! fields on an instance. Here a read delivers the pending events before
-//! the handler clears them. The period needs no match arm.
+//! | Operation | Effect |
+//! | --- | --- |
+//! | `QueueRegsRead::Pfn` | The handler supplies the current page frame number. |
+//! | `QueueRegsWrite::Pfn` | The handler receives a complete `u32` with byte 3 replaced by `0xaa`. |
+//! | Write to `size` | Boreah ignores `0xbb`. There is no `QueueRegsWrite::Size` variant. |
+//!
+//! **Drive the cursor to `None`.** Here the last call to [`Cursor::next`]
+//! ignores the write to `size` and, if you're tracking [`Coverage`], marks
+//! that byte handled. Creating a cursor does no I/O. Stopping early leaves
+//! later bytes untouched.
+//!
+//! The [runnable virtio example](#example-virtio) places both registers
+//! in the full legacy header with MSI-X disabled. It combines manual queue
+//! access with automatic storage and notifications.
+//!
+//! # Register access
+//!
+//! ## Permissions
+//!
+//! By default, registers allow both reads and writes. Set `read_only` or
+//! `write_only` on the block or on individual fields. A field's permissions
+//! override the block default. These rules also apply to regions.
+//!
+//! Boreah ignores writes to read-only fields. The [device example](#example-device)
+//! shows how this protects a status register when a write crosses into it.
+//! Reads of write-only fields use the field's fill byte, then the block's
+//! fill byte, then zero.
+//!
+//! ## Partial accesses
+//!
+//! Manual whole-field handlers always work with a complete value. On reads
+//! Boreah copies only the requested bytes to the guest. Full writes supply
+//! the incoming value directly. For partial writes the register's semantics
+//! determine which policy to use.
+//!
+//! - **Read-modify-write** (`"rmw"`, the read-write default) preserves the
+//!   other bytes as in the [queue example](#a-write-across-both-registers).
+//!   Use [`ReadTarget::is_rmw`] to suppress guest read side effects during
+//!   the merge. Dropping the read handle without supplying a value also
+//!   skips the dependent write.
+//! - **Zero extension** (`"zero"`, required for write-only whole fields)
+//!   supplies zeros outside the request and skips the initial read. For a
+//!   write-one-to-clear register, declare `#[reg(partial_write = "zero")]`
+//!   and apply `flags &= !input.get()`. Only bits written as ones clear.
+//!   See the example on [`WriteSource`].
+//!
+//! ## Fallback handling
+//!
+//! A device with several queues can expose them all through the same
+//! pair of registers. The guest writes a queue index to a separate selector
+//! register. What happens if that index is out of range?
+//!
+//! Match the step together with the result of the queue lookup. Two `None`
+//! arms handle every register when the queue is missing. Rust still checks
+//! that the `Some` arms cover every operation on a valid queue.
 //!
 //! ```
-//! use boreah::{reg_block, Request, Step};
-//!
-//! #[reg_block(backed)]
-//! #[repr(C)]
-//! struct Timer {
-//!     period: u32,
-//!     #[reg(read_only, notify(read))]
-//!     events: u32,
-//! }
-//!
-//! let mut timer = Timer { period: 50, events: 3 };
-//! let mut dst = [0; 8];
-//! let mut cursor = Timer::access(Request::read(0usize, &mut dst)?);
-//! while let Some(Step::Notify(TimerNotify::EventsRead)) = cursor.next_with(&mut timer) {
-//!     timer.events = 0;
-//! }
-//! assert_eq!(&dst[..4], &50u32.to_ne_bytes());
-//! assert_eq!(&dst[4..], &3u32.to_ne_bytes());
-//! assert_eq!(timer.events, 0);
-//! # Ok::<_, boreah::RequestError>(())
-//! ```
-//!
-//! Each `next_with` call borrows the instance only for that call. Supply
-//! the same logical instance each time. Changes made while handling a step
-//! are visible to subsequent accesses. Notifications follow completed
-//! guest accesses, including same-value stores. An internal RMW load,
-//! ignored write or fixed-fill read generates no notification.
-//!
-//! If every field is automatic and there are no notifications or exposed
-//! padding steps, the block implements [`Automatic`] and
-//! `cursor.apply(&mut regs)` completes the in-block transfer.
-//! Use `#[reg(manual)]` on individual fields that need validation or custom
-//! side effects.
-//!
-//! # Indexed arrays and delegation
-//!
-//! A plain array is one register. `indexed` splits it into elements and
-//! `region` gives the handler only the bytes touched. Combine them to
-//! dispatch to repeated subdevices. Here a two-byte request straddles
-//! two channels. Each child receives its own relative offset and shares
-//! the original buffer and [`Coverage`].
-//!
-//! ```
-//! use boreah::{reg_block, Coverage, Request, Step};
-//!
-//! #[reg_block(backed)]
-//! #[repr(C)]
-//! struct Channel { count: u16 }
-//!
-//! #[reg_block]
-//! #[repr(C)]
-//! struct Board {
-//!     #[reg(indexed, region)]
-//!     channels: [Channel; 2],
-//! }
-//!
-//! let mut channels = [
-//!     Channel { count: u16::from_ne_bytes([1, 2]) },
-//!     Channel { count: u16::from_ne_bytes([3, 4]) },
-//! ];
-//! let mut dst = [0; 2];
-//! let mut flags = [false; 2];
-//! let mut coverage = Coverage::new(&mut flags);
-//! let request = Request::read(1u16, &mut dst)?.track(&mut coverage)?;
-//! let mut board = Board::access(request);
-//! while let Some(step) = board.next() {
-//!     match step {
-//!         Step::Read(BoardRead::Channels(i, mut part)) => {
-//!             Channel::access(part.request()).apply(&mut channels[i]);
-//!         }
-//!         Step::Write(BoardWrite::Channels(i, mut part)) => {
-//!             Channel::access(part.request()).apply(&mut channels[i]);
-//!         }
+//! # use boreah::{Coverage, Request, Step, reg_block};
+//! # #[reg_block]
+//! # #[repr(C, packed)]
+//! # struct QueueRegs { pfn: u32, #[reg(read_only)] size: u16 }
+//! # struct Queue { address: u64, size: u16 }
+//! # let mut queues = [Queue { address: 0, size: 256 }];
+//! # let mut flags = [false; 1];
+//! # let mut coverage = Coverage::new(&mut flags);
+//! # let request = Request::write(1usize, &[0xaa])?.track(&mut coverage)?;
+//! # let mut cursor = QueueRegs::access(request);
+//! let index = 99; // The guest selected a queue that does not exist.
+//! # while let Some(step) = cursor.next() {
+//! let selected = queues.get_mut(index);
+//! match (step, selected) {
+//!     (Step::Read(read), None) => read.fill(0),
+//!     (Step::Write(write), None) => write.ignore(),
+//!     (Step::Read(QueueRegsRead::Size(out)), Some(q)) => out.set(q.size),
+//!     (Step::Read(QueueRegsRead::Pfn(out)), Some(q)) => {
+//!         out.set((q.address >> 12) as u32);
+//!     }
+//!     (Step::Write(QueueRegsWrite::Pfn(input)), Some(q)) => {
+//!         q.address = u64::from(input.get()) << 12;
 //!     }
 //! }
-//! assert!(coverage.all_handled());
-//! assert_eq!(dst, [2, 3]);
+//! # }
+//! # assert!(coverage.all_handled());
 //! # Ok::<_, boreah::RequestError>(())
 //! ```
 //!
-//! For a memory window, use [`ReadRegion::range`] or [`WriteRegion::range`]
-//! to index your storage directly. Region offsets are relative to the field or
-//! indexed element. Padding offsets are relative to the block.
+//! During a partial write, `fill(0)` supplies the old value for the merge.
+//! The subsequent `ignore()` marks the write handled for [`Coverage`].
+//! Match operations independent of the selector with `_` in the second
+//! position, as the [virtio example](#example-virtio) does for notifications.
+//!
+//! ## Backed fields and notifications
+//!
+//! With `#[reg_block(backed)]`, Boreah loads and stores `Copy + RegisterValue`
+//! fields on an instance. A backed block with no manual fields, regions,
+//! or notifications implements [`Automatic`]. Unless you expose padding,
+//! [`Cursor::apply`] then completes the in-block transfer in one call.
+//!
+//! You can customize individual fields in two ways.
+//!
+//! - Use `#[reg(manual)]` when the device must decide whether to accept a
+//!   write or compute a value before a read.
+//! - Use `#[reg(notify(read))]` or `#[reg(notify(write))]` to react **after**
+//!   a transfer. The [timer example](#example-timer) uses a read notification
+//!   to clear an event register.
+//!
+//! In either case, loop over [`Cursor::next_with`] with the same instance.
+//! You can update the instance while handling a step. Later accesses see
+//! those changes. See [`Step::Notify`] for notification timing and variant names.
+//!
+//! ## Arrays and regions
+//!
+//! A plain array is one register. With `#[reg(indexed)]` each element is
+//! independent and the variant carries its `usize` index before the handle.
+//!
+//! Use `#[reg(region)]` for a memory window or child device. [`ReadRegion`]
+//! and [`WriteRegion`] expose only the bytes touched, without a whole-value
+//! merge. Use `range()` to index storage or `request()` to lend the bytes
+//! to another block. The [channels example](#example-channels) combines
+//! both options with `#[reg(indexed, region)]`. A request spanning two
+//! channels yields two handles, each with an offset relative to its channel.
+//!
+//! ## Padding
+//!
+//! By default, padding reads return zero and writes are ignored. Use
+//! [`Cursor::with_padding_fill`] to change that byte or [`Cursor::expose_padding`]
+//! to receive [`Step::Padding`] with block-relative offsets. Both affect only
+//! padding the cursor has yet to process.
+//!
+//! # Request handling
+//!
+//! ## Boundaries and coverage
+//!
+//! [`Request`] validates the offset and length independently of the block.
+//! If your bus requires containment, check [`Cursor::has_remainder`] before
+//! driving the cursor. To split a transfer across mappings, forward the suffix
+//! with [`Cursor::into_remainder`] and [`Request::rebase`]. See [`Coverage`]
+//! for an example tracking which bytes each mapping handled.
+//!
+//! ## Byte order
+//!
+//! [`RegisterValue`] provides typed [`ReadTarget::set`] and [`WriteSource::get`].
+//! Fixed-width integers use native byte order. Use `[u8; N]` for address-order
+//! bytes or implement the trait on a newtype for an explicit byte order.
+//! Manual fields can also use [`ReadTarget::put_bytes`] and [`WriteSource::copy_to`]
+//! without implementing the trait.
+//!
+//! ## Scratch storage
+//!
+//! `QueueRegs::access` keeps scratch storage inside the cursor. If that
+//! would take too much stack space, supply your own array with
+//! [`QueueRegs::access_with_scratch`](RegBlock::access_with_scratch).
+//! Neither constructor requires importing [`RegBlock`].
 //!
 //! # Attribute reference
 //!
 //! Apply `#[reg_block(...)]` to a nonempty, non-generic `#[repr(C)]` struct
 //! with named, positive-sized members. Rust's `packed`, `packed(N)` and
-//! `align(N)` modifiers determine actual placement. Use `#[cfg]` above
-//! `#[reg_block]` to gate the whole declaration. Conditional fields are
-//! unsupported. Combine field options inside `#[reg(...)]`. For example,
-//! this register reports events on reads and accepts a write-one-to-clear
-//! mask at the same address.
+//! `align(N)` modifiers affect placement. To conditionally compile a block,
+//! put `#[cfg]` above `#[reg_block]`. Conditional fields are unsupported.
+//!
+//! ## Block attributes
+//!
+//! | Option | Effect |
+//! | --- | --- |
+//! | `backed` | [Store ordinary fields automatically](#backed-fields-and-notifications). Requires `layout = "keep"`. |
+//! | `read_only`, `write_only`, `write_only(fill = 0xff)` | Set default [permissions](#permissions) for non-padding fields. Both directions are enabled by default. |
+//! | `module = queue_regs` | Group [generated items](#generated-api) in a module. Requires a module-level declaration. |
+//! | `layout = "keep"` (default) | Keep the input struct and its visibility. With a module, also expose it as `queue_regs::Block`. |
+//! | `layout = "private"` | Expose only an opaque `queue_regs::Block` with the original size and alignment. The module defaults to the snake_case struct name. |
+//! | `read`, `write`, `field`, `step`, `exposed_step`, `notify` | Override generated type names, e.g. `read = Fetch`. Only backed blocks support `notify`. |
+//!
+//! ## Field attributes
+//!
+//! Combine options in one attribute, e.g. `#[reg(read_only, notify(read))]`
+//! on a stored field. You don't need to import `reg` separately.
+//!
+//! | Option | Effect |
+//! | --- | --- |
+//! | `read_only` | Ignore writes without reading the device. |
+//! | `write_only`, `write_only(fill = 0xff)` | Return a fixed byte on reads. Zero-extend partial writes to whole values. |
+//! | `read_write` | Enable both directions even on a restricted block. |
+//! | `partial_write = "rmw"` or `"zero"` | [Preserve or zero untouched bytes](#partial-accesses) of a writable whole field or element. Defaults to `"rmw"` for read-write fields and `"zero"` for write-only fields. |
+//! | `manual` | Handle a whole field on a backed block yourself in both enabled directions. |
+//! | `notify(read)`, `notify(write)`, `notify(read, write)` | Request [notifications](#backed-fields-and-notifications) for selected automatic accesses. Only enabled directions are valid. |
+//! | `indexed` | Handle each outer [array element](#arrays-and-regions) independently. |
+//! | `region` | Delegate only the [requested bytes](#arrays-and-regions). Regions are always manual. |
+//! | `padding` | Reserve space. Use alone. Adjacent explicit and alignment [padding](#padding) coalesce. |
+//! | `name = Interrupt` | Override the field identity and default variant names. The default converts the member name to UpperCamelCase. |
+//! | `read_name = Status`, `write_name = Acknowledge` | Rename individual manual access variants. Both still report the same identity through `field()`. |
+//!
+//! ## Generated API
+//!
+//! For `QueueRegs` the macro implements [`RegBlock`] and generates the following
+//! items alongside the struct. Inside a generated module, type names lose the
+//! `QueueRegs` prefix. Manual whole-field types must be as visible as their
+//! access enums.
+//!
+//! | Item | Purpose |
+//! | --- | --- |
+//! | `QueueRegs::access(request)` | Create a [`Cursor`] with inline [scratch storage](#scratch-storage). |
+//! | `QueueRegs::access_with_scratch(request, &mut scratch)` | Create a [`BorrowedCursor`] using a caller-supplied scratch array. |
+//! | `QueueRegs::SCRATCH_SIZE` | Number of bytes required for [scratch storage](#scratch-storage). |
+//! | `QueueRegsRead`, `QueueRegsWrite` | Manual operations. Use `field()` and `index()` to identify the register and optional element. |
+//! | `QueueRegsRead::fill(byte)` | [Supply a repeated byte](#fallback-handling) for any whole value or requested region. |
+//! | `QueueRegsWrite::ignore()` | [Acknowledge a write](#fallback-handling) to any field or region without applying it. |
+//! | `QueueRegsNotify` (backed only) | Completed automatic accesses, with the same identity queries. |
+//! | `QueueRegsStep`, `QueueRegsExposedStep` | [`Step`] aliases for default and exposed padding. |
+//! | `QueueRegsField` | Field identity with `name()`, `offset()`, `size()` and `range()` for the full member, including an entire array. |
+//! | `QueueRegs::FIELDS`, `QueueRegs::locate(offset)` | Non-padding fields in declaration order and lookup by byte offset. Padding and outside addresses return `None`. |
+//! | `QueueRegs::SIZE`, `QueueRegs::HAS_PADDING`, `QueueRegs::MAX_FIELD_SIZE` | Total size including padding, whether padding exists, and largest non-padding field in bytes. |
+//!
+//! Layout queries are usable in const expressions.
+//!
+//! With `layout = "private"`, the macro derives the module name `queue_regs`
+//! from `QueueRegs`. Declare the block at module scope.
 //!
 //! ```
-//! use boreah::{reg_block, Request, Step};
-//!
-//! #[reg_block(module = irq, read = Fetch, write = Store)]
-//! #[repr(C)]
-//! struct Interrupts {
-//!     #[reg(name = Events, read_name = Status, write_name = Clear,
-//!           partial_write = "zero")]
-//!     pending: u16,
+//! #[boreah::reg_block(layout = "private")]
+//! #[repr(C, packed)]
+//! struct QueueRegs {
+//!     pfn: u32,
+//!     #[reg(read_only)]
+//!     size: u16,
 //! }
 //!
-//! # fn main() -> Result<(), boreah::RequestError> {
-//! let mut flags = u16::MAX;
-//! let mut cursor = irq::Block::access(Request::write(1usize, &[0x0f])?);
-//! while let Some(step) = cursor.next() {
-//!     match step {
-//!         Step::Read(irq::Fetch::Status(out)) => out.set(flags),
-//!         Step::Write(irq::Store::Clear(input)) => flags &= !input.get(),
-//!     }
-//! }
-//! assert_eq!(flags.to_ne_bytes(), [0xff, 0xf0]);
-//! assert_eq!(Interrupts::locate(1), Some(irq::Field::Events));
-//! # Ok(())
+//! # fn main() {
+//! assert_eq!(queue_regs::Block::locate(4), Some(queue_regs::Field::Size));
 //! # }
 //! ```
 //!
-//! ## Block options
+//! The macro finds the runtime through `Cargo.toml` even if you rename
+//! the dependency. If another macro produces a manual field type, pass
+//! the layout's explicit name in place of `Self`. Ordinary array lengths
+//! can use `Self`.
 //!
-//! | Option | Effect |
-//! | --- | --- |
-//! | `backed` | Store ordinary values automatically. The default is manual handling. Requires `layout = "keep"`. |
-//! | `read_only`, `write_only`, `write_only(fill = 0xff)` | Set the default direction of non-padding fields. The default allows both directions. |
-//! | `module = port` | Group generated types in `port`. With the default layout the original struct is also available as `port::Block`. |
-//! | `layout = "keep"` | Keep the input struct and its visibility. This is the default. |
-//! | `layout = "private"` | Replace the original public path with an opaque `port::Block` having the same size and alignment. The module defaults to the snake_case struct name. |
-//! | `read`, `write`, `field`, `step`, `exposed_step`, `notify` | Override generated type names with identifiers, e.g. `read = Fetch`. Only backed blocks generate `notify`. |
+//! # Runnable examples
 //!
-//! For `Port` the default sibling names are `PortRead`, `PortWrite`,
-//! `PortField`, `PortStep`, `PortExposedStep` and, for backed mode,
-//! `PortNotify`. Inside a module the `Port` prefix disappears. Module
-//! placement requires a module-level declaration. Public manual whole-field
-//! types must be visible to callers.
+//! Expand an example to see its complete source from `boreah/examples/`.
+//! Run it from the workspace with `cargo run -p boreah --example timer`,
+//! substituting the example name.
 //!
-//! The macro implements [`RegBlock`] for the layout, and `Port::access`
-//! returns a [`Cursor<'_, Port>`](Cursor). The cursor, its loop and all byte
-//! movement live in this crate. The generated code only decodes offsets and
-//! selects each field's handling.
+//! <details id="example-device">
+//! <summary><code>device</code> — A partial write crossing into a read-only register</summary>
 //!
-//! ## Field options
-//!
-//! | Option | Effect |
-//! | --- | --- |
-//! | `indexed` | Handle each outer array element independently. The variant carries its zero-based `usize` index before the handle. |
-//! | `region` | Delegate the exact intersection, with no whole-field merge or automatic storage. |
-//! | `padding` | Treat the member as reserved space. Use alone. Adjacent explicit and alignment padding coalesce. |
-//! | `read_only` | Ignore writes, including partial writes, without a device read. |
-//! | `write_only` or `write_only(fill = 0xff)` | Fill reads automatically. Use the field's fill byte, then the block's fill byte, then zero. Partial whole-field writes zero-extend. |
-//! | `read_write` | Enable both directions even on a restricted block. Each explicit field direction replaces the block default. |
-//! | `partial_write = "rmw"` or `partial_write = "zero"` | Preserve or zero untouched bytes of a writable whole field or element. RMW requires both directions. |
-//! | `manual` | On a backed block, handle a whole field yourself in both enabled directions. Regions are already manual. |
-//! | `notify(read)`, `notify(write)`, `notify(read, write)` | Notify after each selected automatic access. Only enabled directions are valid. |
-//! | `name = Interrupt` | Override the field identity and default access variant names. The default converts the member to UpperCamelCase. |
-//! | `read_name = Status`, `write_name = Acknowledge` | Rename individual manual access variants. Both still identify the same field through `field()`. |
-//!
-//! `Port::FIELDS` lists non-padding fields in declaration order.
-//! `Port::locate(offset)` returns a field identity or `None` for padding
-//! and outside addresses. Each identity exposes `name()`, `offset()`,
-//! `size()` and `range()` for the full declared member, including an
-//! entire indexed array. These queries and the layout constants are usable
-//! in const expressions.
-//!
-//! # Request boundaries and coverage
-//!
-//! [`Request::read`] and [`Request::write`] use a whole slice. Use
-//! [`Request::read_len`] or [`Request::write_len`] for a prefix of a staging
-//! buffer. The offset selects the [`AccessIndex`] type (`u8`, `u16`, `u32`,
-//! `u64` or `usize`). Length and last addressed byte must fit. For custom
-//! storage implement [`ByteBuffer`] and [`ByteSink`] or [`ByteSource`].
-//!
-//! Check `has_remainder()` before any steps if the bus requires containment.
-//! Otherwise `into_remainder()` returns the suffix beyond the block even
-//! when iteration stopped early. Any skipped in-block bytes stay behind.
-//! Use [`Request::rebase`] to forward the suffix to the next mapping.
-//!
-//! ```
-//! use boreah::{reg_block, Coverage, Request};
-//!
-//! #[reg_block(backed)]
-//! #[repr(C)]
-//! struct Page { bytes: [u8; 4] }
-//!
-//! let mut first = Page { bytes: *b"abcd" };
-//! let mut second = Page { bytes: *b"efgh" };
-//! let mut dst = [0; 3];
-//! let mut flags = [false; 3];
-//! let mut coverage = Coverage::new(&mut flags);
-//! let request = Request::read(3usize, &mut dst)?.track(&mut coverage)?;
-//! let mut cursor = Page::access(request);
-//! cursor.apply(&mut first);
-//! assert!(cursor.all_handled()); // Just the byte in the first page.
-//! let rest = cursor.into_remainder().unwrap().rebase(Page::SIZE)?;
-//! Page::access(rest).apply(&mut second);
-//! assert!(coverage.all_handled()); // All three bytes.
-//! assert_eq!(&dst, b"def");
-//! # Ok::<_, boreah::RequestError>(())
+//! ```rust
+#![doc = include_str!("../examples/device.rs")]
 //! ```
 //!
-//! [`Request::track`] clears one flag per request byte. Dropped handles
-//! leave bytes unmarked. Consuming a write with `ignore()` acknowledges it.
-//! Borrowing `bytes()` or `bytes_mut()` leaves coverage unchanged. Use
-//! `mark_handled(range)` relative to the start of that borrowed span.
-//! Without tracking, `all_handled()` always returns `true` on cursors and spans.
+//! </details>
 //!
-//! # Padding and scratch storage
+//! <details id="example-virtio">
+//! <summary><code>virtio</code> — Legacy PCI header, queue selection and interrupt acknowledgment</summary>
 //!
-//! By default padding reads return zero and padding writes are ignored.
-//! Use `with_padding_fill(byte)` to change the fill value.
-//! Use `expose_padding()` to handle padding yourself through [`Step::Padding`].
-//! Both affect only padding not yet processed.
+//! ```rust
+#![doc = include_str!("../examples/virtio.rs")]
+//! ```
 //!
-//! `Port::SIZE` includes padding. `MAX_FIELD_SIZE` excludes padding and
-//! counts arrays in full. `SCRATCH_SIZE` is the largest manual whole value,
-//! counting a single element for indexed arrays. `access` stores scratch
-//! inline. `Port::access_with_scratch(request, &mut scratch)` returns a
-//! [`BorrowedCursor<'_, '_, Port>`](BorrowedCursor) that borrows a caller-owned
-//! `[u8; Port::SCRATCH_SIZE]`. Automatic conversions can still use temporary
-//! stack space proportional to the stored value.
+//! </details>
 //!
-//! The macro finds the runtime through `Cargo.toml`, including a renamed
-//! dependency. In a macro that produces a manual field type, pass the layout's
-//! explicit name in place of `Self`. Ordinary array lengths can use `Self`.
+//! <details id="example-timer">
+//! <summary><code>timer</code> — Automatic storage and clear-on-read events</summary>
+//!
+//! ```rust
+#![doc = include_str!("../examples/timer.rs")]
+//! ```
+//!
+//! </details>
+//!
+//! <details id="example-channels">
+//! <summary><code>channels</code> — Delegating a transfer across two child devices</summary>
+//!
+//! ```rust
+#![doc = include_str!("../examples/channels.rs")]
+//! ```
+//!
+//! </details>
 #![no_std]
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
@@ -378,6 +413,12 @@ pub enum Step<R, W, N = Infallible, P = Infallible> {
     /// Consume or explicitly ignore the incoming write.
     Write(W),
     /// Observe a completed access to a stored value.
+    ///
+    /// The generated notification enum appends `Read` or `Written` to
+    /// the field identity, e.g. `EventsRead` or `PeriodWritten`. Indexed
+    /// fields carry the element index and notify once per touched element.
+    /// Partial accesses and same-value stores count. Internal reads for
+    /// merging, ignored writes and fixed-fill reads do not notify.
     Notify(N),
     /// Handle an exposed padding span.
     Padding(P),

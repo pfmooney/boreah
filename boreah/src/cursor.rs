@@ -48,6 +48,12 @@ pub trait RegBlock: Sized {
 
     /// Borrow the block's scratch array for the lifetime of the cursor.
     /// Its initial contents can be arbitrary. Its final contents are unspecified.
+    ///
+    /// For a generated block `B`, supply a mutable `[u8; B::SCRATCH_SIZE]`.
+    /// This bound counts the largest manual whole value, or one element
+    /// for an indexed field. Regions, padding and
+    /// automatic fields contribute zero. Automatic conversions can still
+    /// use temporary stack space proportional to the stored value.
     fn access_with_scratch<'a, 's, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized>(
         request: Request<'a, I, D, S>,
         scratch: &'s mut Self::Scratch,
@@ -201,6 +207,8 @@ where
     /// Return only the suffix beyond this block, preserving buffer and coverage.
     /// Unvisited bytes inside the block are abandoned. Rebase the suffix
     /// against the next block's origin before forwarding it.
+    ///
+    /// See [`Coverage`](crate::Coverage) for an example using [`Request::rebase`].
     #[must_use]
     pub fn into_remainder(self) -> Option<Request<'a, I, D, S>> {
         self.engine.into_remainder()

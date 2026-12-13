@@ -1,3 +1,4 @@
+// A write spans the writable control register and the read-only status register.
 use boreah::{Request, RequestError, Step, reg_block};
 
 #[reg_block]
@@ -28,10 +29,10 @@ fn main() -> Result<(), RequestError> {
         control: u16::from_ne_bytes([0x11, 0x22]),
         status: u16::from_ne_bytes([0x33, 0x44]),
     };
-    device.emulate(Request::write(1usize, &[0xaa, 0xbb])?);
+    device.emulate(Request::write(1, &[0xaa, 0xbb])?);
 
     let mut dst = [0; 4];
-    device.emulate(Request::read(0usize, &mut dst)?);
+    device.emulate(Request::read(0, &mut dst)?);
     assert_eq!(dst, [0x11, 0xaa, 0x33, 0x44]);
     Ok(())
 }
