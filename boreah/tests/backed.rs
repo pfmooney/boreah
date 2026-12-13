@@ -1,6 +1,10 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 use boreah::{
-    ByteBuffer, ByteSink, ByteSource, Coverage, Io, Padding, RegisterValue, Request, RequestError,
-    Step, reg_block,
+    ByteBuffer, ByteSink, ByteSource, Coverage, Io, Padding, RegisterValue,
+    Request, RequestError, Step, reg_block,
 };
 
 // Use the opposite of native order on every host.
@@ -60,10 +64,16 @@ impl Packed {
             Step::Read(ManualRead::Special(out)) => out.set(self.special),
             Step::Read(ManualRead::Mask(out)) => out.set(self.mask),
             Step::Read(ManualRead::Status(out)) => out.set(self.status),
-            Step::Write(ManualWrite::Words(i, input)) => self.words[i] = input.get(),
-            Step::Write(ManualWrite::Special(input)) => self.special = input.get(),
+            Step::Write(ManualWrite::Words(i, input)) => {
+                self.words[i] = input.get()
+            }
+            Step::Write(ManualWrite::Special(input)) => {
+                self.special = input.get()
+            }
             Step::Write(ManualWrite::Mask(input)) => self.mask = input.get(),
-            Step::Write(ManualWrite::Command(input)) => self.command = input.get(),
+            Step::Write(ManualWrite::Command(input)) => {
+                self.command = input.get()
+            }
         }
     }
 }
@@ -114,7 +124,8 @@ fn check_ranges(
                     }
                     expected[start..end].copy_from_slice(&src.0[..len]);
                     expected[0] = original.gap;
-                    expected[9..11].copy_from_slice(&original.status.to_ne_bytes());
+                    expected[9..11]
+                        .copy_from_slice(&original.status.to_ne_bytes());
                     Io::Write(&src)
                 } else {
                     let visible = b"\0abcdefghij\xe0\xe0";
@@ -128,7 +139,11 @@ fn check_ranges(
                     &mut copy,
                 );
                 assert!(coverage.all_handled());
-                assert_eq!(copy.bytes(), expected, "{start}..{end}, write={write}");
+                assert_eq!(
+                    copy.bytes(),
+                    expected,
+                    "{start}..{end}, write={write}"
+                );
                 assert_eq!(dst.0, readback, "{start}..{end}, write={write}");
                 assert_eq!(original.bytes(), *b"-abcdefghijkl");
             }
@@ -138,7 +153,8 @@ fn check_ranges(
 }
 
 #[test]
-fn all_packed_subranges_match_address_order_bytes() -> Result<(), RequestError> {
+fn all_packed_subranges_match_address_order_bytes() -> Result<(), RequestError>
+{
     assert_eq!(Packed::SCRATCH_SIZE, 0);
     assert_eq!(Manual::SCRATCH_SIZE, 2);
     check_ranges(|request, regs| {
@@ -155,7 +171,9 @@ fn all_packed_subranges_match_address_order_bytes() -> Result<(), RequestError> 
         }
     })?;
     check_ranges(|request, regs| Packed::access(request).apply(regs))?;
-    check_ranges(|request, regs| Packed::access_with_scratch(request, &mut []).apply(regs))?;
+    check_ranges(|request, regs| {
+        Packed::access_with_scratch(request, &mut []).apply(regs)
+    })?;
     check_ranges(|request, regs| {
         let step: Option<PackedStep> = Packed::access(request).next_with(regs);
         assert!(step.is_none());
@@ -173,12 +191,14 @@ struct Page {
 }
 
 #[test]
-fn apply_preserves_the_unhandled_suffix_for_forwarding() -> Result<(), RequestError> {
+fn apply_preserves_the_unhandled_suffix_for_forwarding()
+-> Result<(), RequestError> {
     assert_eq!(Page::SCRATCH_SIZE, 0);
     let mut page = Page { data: [0; 4096] };
     let mut flags = [false; 4];
     let mut coverage = Coverage::new(&mut flags);
-    let mut cursor = Page::access(Request::write(4094usize, b"abcd")?.track(&mut coverage)?);
+    let mut cursor =
+        Page::access(Request::write(4094usize, b"abcd")?.track(&mut coverage)?);
     cursor.apply(&mut page);
     assert!(cursor.all_handled());
     assert!(cursor.has_remainder());
@@ -216,7 +236,9 @@ impl Queue {
     fn handle(&mut self, step: QueueRegsStep<'_>) {
         match step {
             Step::Read(QueueRegsRead::Status(out)) => out.set(self.regs.status),
-            Step::Write(QueueRegsWrite::Status(input)) => self.regs.status &= !input.get(),
+            Step::Write(QueueRegsWrite::Status(input)) => {
+                self.regs.status &= !input.get()
+            }
             Step::Notify(QueueRegsNotify::ControlWritten) => {
                 self.enabled = self.regs.control & 1 != 0;
             }
@@ -235,8 +257,8 @@ impl Queue {
 }
 
 #[test]
-fn mixed_queue_commits_before_notifying_and_lends_steps_to_the_device() -> Result<(), RequestError>
-{
+fn mixed_queue_commits_before_notifying_and_lends_steps_to_the_device()
+-> Result<(), RequestError> {
     assert_eq!(QueueRegs::SCRATCH_SIZE, 2);
     let mut queue = Queue {
         regs: QueueRegs {
@@ -265,7 +287,8 @@ fn mixed_queue_commits_before_notifying_and_lends_steps_to_the_device() -> Resul
 }
 
 #[test]
-fn exposed_write_resumes_through_the_last_partial_register() -> Result<(), RequestError> {
+fn exposed_write_resumes_through_the_last_partial_register()
+-> Result<(), RequestError> {
     #[reg_block(backed)]
     #[repr(C)]
     struct Mixed {
@@ -294,20 +317,24 @@ fn exposed_write_resumes_through_the_last_partial_register() -> Result<(), Reque
         Some(Step::Notify(MixedNotify::TriggerWritten))
     ));
     assert_eq!([regs.data, regs.trigger], *b"ab");
-    let Some(Step::Padding(Padding::Write(pad))) = cursor.next_with(&mut regs) else {
+    let Some(Step::Padding(Padding::Write(pad))) = cursor.next_with(&mut regs)
+    else {
         panic!()
     };
     assert_eq!(pad.bytes(), b"cd");
     pad.ignore();
 
     // The read reserves the final byte. Its write still has to run.
-    let Some(Step::Read(MixedRead::Mask(out))) = cursor.next_with(&mut regs) else {
+    let Some(Step::Read(MixedRead::Mask(out))) = cursor.next_with(&mut regs)
+    else {
         panic!()
     };
     assert!(out.is_rmw());
     out.set(regs.mask);
     assert!(!cursor.all_handled());
-    let Some(Step::Write(MixedWrite::Mask(input))) = cursor.next_with(&mut regs) else {
+    let Some(Step::Write(MixedWrite::Mask(input))) =
+        cursor.next_with(&mut regs)
+    else {
         panic!()
     };
     regs.mask = input.get();
@@ -348,7 +375,8 @@ impl Signals {
 }
 
 #[test]
-fn notification_only_metadata_and_partial_same_value_stores() -> Result<(), RequestError> {
+fn notification_only_metadata_and_partial_same_value_stores()
+-> Result<(), RequestError> {
     use Event::*;
     const fn identity(event: Event) -> (SignalsField, Option<usize>) {
         (event.field(), event.index())
@@ -373,12 +401,9 @@ fn notification_only_metadata_and_partial_same_value_stores() -> Result<(), Requ
     assert_eq!(Signals::FIELDS[0], SignalsField::Control);
     let mut regs = Signals::new();
     let mut cursor = Signals::access(Request::write(1usize, b"bcdefXhYZ")?);
-    for expected in [
-        ControlWritten,
-        SlotsWritten(0),
-        SlotsWritten(1),
-        TriggerWritten,
-    ] {
+    for expected in
+        [ControlWritten, SlotsWritten(0), SlotsWritten(1), TriggerWritten]
+    {
         let step: SignalsStep = cursor.next_with(&mut regs).unwrap();
         let Step::Notify(event) = step;
         assert_eq!(event, expected);
@@ -390,12 +415,15 @@ fn notification_only_metadata_and_partial_same_value_stores() -> Result<(), Requ
 }
 
 #[test]
-fn notification_stops_after_commit_and_resume_sees_handler_changes() -> Result<(), RequestError> {
+fn notification_stops_after_commit_and_resume_sees_handler_changes()
+-> Result<(), RequestError> {
     use Event::*;
     let mut regs = Signals::new();
     let mut flags = [false; 7];
     let mut coverage = Coverage::new(&mut flags);
-    let mut cursor = Signals::access(Request::write(1usize, b"1234567")?.track(&mut coverage)?);
+    let mut cursor = Signals::access(
+        Request::write(1usize, b"1234567")?.track(&mut coverage)?,
+    );
     assert!(matches!(
         cursor.next_with(&mut regs),
         Some(Step::Notify(ControlWritten))
@@ -426,11 +454,10 @@ fn notification_stops_after_commit_and_resume_sees_handler_changes() -> Result<(
 fn exposed_padding_alternates_with_notifications() -> Result<(), RequestError> {
     let mut regs = Signals::new();
     let mut dst = [0; 4];
-    let mut cursor = Signals::access(Request::read(7u8, &mut dst)?).expose_padding();
+    let mut cursor =
+        Signals::access(Request::read(7u8, &mut dst)?).expose_padding();
     let step: SignalsExposedStep<'_, u8> = cursor.next_with(&mut regs).unwrap();
-    let Step::Padding(Padding::Read(out)) = step else {
-        panic!()
-    };
+    let Step::Padding(Padding::Read(out)) = step else { panic!() };
     assert_eq!(out.block_range(), 8..10);
     out.fill(0x55);
     assert!(matches!(
@@ -440,12 +467,15 @@ fn exposed_padding_alternates_with_notifications() -> Result<(), RequestError> {
     assert!(cursor.next_with(&mut regs).is_none());
     assert_eq!(dst, [0xfe, 0x55, 0x55, 0x77]);
 
-    let mut cursor = Signals::access(Request::write(7u8, b"abcd")?).expose_padding();
+    let mut cursor =
+        Signals::access(Request::write(7u8, b"abcd")?).expose_padding();
     assert!(matches!(
         cursor.next_with(&mut regs),
         Some(Step::Notify(Event::TriggerWritten))
     ));
-    let Some(Step::Padding(Padding::Write(input))) = cursor.next_with(&mut regs) else {
+    let Some(Step::Padding(Padding::Write(input))) =
+        cursor.next_with(&mut regs)
+    else {
         panic!()
     };
     assert_eq!(input.bytes(), b"bc");
@@ -470,7 +500,8 @@ struct Window {
 }
 
 #[test]
-fn byte_only_manual_elements_and_regions_leave_instance_untouched() -> Result<(), RequestError> {
+fn byte_only_manual_elements_and_regions_leave_instance_untouched()
+-> Result<(), RequestError> {
     assert_eq!(Window::SCRATCH_SIZE, 2);
     let mut regs = Window {
         values: [Opaque([0; 2]), Opaque([0; 2])],
@@ -492,7 +523,9 @@ fn byte_only_manual_elements_and_regions_leave_instance_untouched() -> Result<()
                 input.copy_to(&mut values[i]);
             }
             Step::Read(WindowRead::Buffer(_)) => panic!(),
-            Step::Write(WindowWrite::Buffer(input)) => input.copy_to(&mut buffer),
+            Step::Write(WindowWrite::Buffer(input)) => {
+                input.copy_to(&mut buffer)
+            }
         }
     }
     assert_eq!(indices, [0, 0, 1]);
@@ -540,7 +573,9 @@ mod scoped_backed {
 
         let mut dst = [0; 8];
         let mut cursor = inner::Timer::access(Request::read(0usize, &mut dst)?);
-        let Some(Step::Notify(timer::Notify::EventsRead)) = cursor.next_with(&mut regs) else {
+        let Some(Step::Notify(timer::Notify::EventsRead)) =
+            cursor.next_with(&mut regs)
+        else {
             panic!()
         };
         regs.clear_events();
@@ -553,6 +588,7 @@ mod scoped_backed {
 }
 
 #[test]
-fn backed_module_with_restricted_visibility_accesses_private_fields() -> Result<(), RequestError> {
+fn backed_module_with_restricted_visibility_accesses_private_fields()
+-> Result<(), RequestError> {
     scoped_backed::verify()
 }

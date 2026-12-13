@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(warnings)]
@@ -101,7 +105,8 @@ fn every_subrange_matches_the_byte_map() {
                         }
                     }
                     Step::Padding(Padding::Write(h)) => {
-                        let stop = end.min(if next < 4 { 4 } else { Bank::SIZE });
+                        let stop =
+                            end.min(if next < 4 { 4 } else { Bank::SIZE });
                         assert_eq!(h.block_range(), next..stop);
                         assert_eq!(h.bytes(), &model[next..stop]);
                         h.ignore();
@@ -154,22 +159,19 @@ fn padding_only_and_restricted_maps() {
     assert_eq!(EmptyMap::FIELDS.len(), 0);
     assert_eq!((EmptyMap::MAX_FIELD_SIZE, EmptyMap::SCRATCH_SIZE), (0, 0));
     let mut dst = [10; 4];
-    let mut c = EmptyMap::access(Request::read(2u8, &mut dst).unwrap()).with_padding_fill(9);
+    let mut c = EmptyMap::access(Request::read(2u8, &mut dst).unwrap())
+        .with_padding_fill(9);
     let step: Option<EmptyMapStep> = c.next();
     assert!(step.is_none());
     assert!(c.has_remainder());
     assert_eq!(dst, [9, 9, 9, 10]);
     let mut flags = [false; 4];
     let mut coverage = Coverage::new(&mut flags);
-    let req = Request::read(2u8, &mut dst)
-        .unwrap()
-        .track(&mut coverage)
-        .unwrap();
+    let req =
+        Request::read(2u8, &mut dst).unwrap().track(&mut coverage).unwrap();
     let mut c = EmptyMap::access(req).expose_padding();
     let event: EmptyMapExposedStep<'_, u8> = c.next().unwrap();
-    let Step::Padding(Padding::Read(mut p)) = event else {
-        panic!()
-    };
+    let Step::Padding(Padding::Read(mut p)) = event else { panic!() };
     assert_eq!((p.block_offset(), p.len()), (2, 3));
     p.bytes_mut().fill(3);
     assert!(!p.all_handled());
@@ -225,18 +227,22 @@ fn opaque_layout_keeps_alignment_and_relative_names() {
     let mut dst = [0; 3];
     let mut c = outer::Block::access(Request::read(15u16, &mut dst).unwrap());
     for i in 0..2 {
-        let Some(Step::Read(outer::Read::Children(index, mut part))) = c.next() else {
+        let Some(Step::Read(outer::Read::Children(index, mut part))) = c.next()
+        else {
             panic!()
         };
         assert_eq!(index, i);
-        let mut child = sub_block::Block::access(part.request()).expose_padding();
+        let mut child =
+            sub_block::Block::access(part.request()).expose_padding();
         assert!(!child.has_remainder());
         match child.next().unwrap() {
             Step::Padding(Padding::Read(p)) => {
                 assert_eq!(p.block_range(), 15..16);
                 p.fill(3);
             }
-            Step::Read(sub_block::Read::Data(0, h)) => h.set(u16::from_ne_bytes([4, 5])),
+            Step::Read(sub_block::Read::Data(0, h)) => {
+                h.set(u16::from_ne_bytes([4, 5]))
+            }
             _ => panic!(),
         }
     }
@@ -260,9 +266,6 @@ struct Conditional {
 
 #[test]
 fn whole_block_cfg() {
-    assert_eq!(
-        Conditional::SIZE,
-        if cfg!(debug_assertions) { 1 } else { 4 }
-    );
+    assert_eq!(Conditional::SIZE, if cfg!(debug_assertions) { 1 } else { 4 });
     assert_eq!(Conditional::locate(0), Some(ConditionalField::X));
 }

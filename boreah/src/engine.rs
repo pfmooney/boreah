@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Direction-specific request state used by generated dispatch.
 use core::{
     marker::PhantomData,
@@ -6,7 +10,8 @@ use core::{
 
 use crate::buffer::{AccessIndex, ByteSink, ByteSource, Io, Request, View};
 use crate::handle::{
-    ReadPadding, ReadRegion, ReadTarget, Source, Target, WritePadding, WriteRegion, WriteSource,
+    ReadPadding, ReadRegion, ReadTarget, Source, Target, WritePadding,
+    WriteRegion, WriteSource,
 };
 use crate::value::{ByteArray, RegisterValue, check_width};
 use crate::{CursorStep, Padding, RegBlock};
@@ -28,7 +33,10 @@ pub trait Dispatch<Block: RegBlock> {
         part: Part<Block::Field>,
         field: Block::Field,
         regs: &mut Block::Instance,
-    ) -> ControlFlow<CursorStep<'s, Block, I, D, S>, Reader<'s, Block::Field, I, D, S, B>>;
+    ) -> ControlFlow<
+        CursorStep<'s, Block, I, D, S>,
+        Reader<'s, Block::Field, I, D, S, B>,
+    >;
 
     #[allow(clippy::type_complexity)]
     fn write<
@@ -42,7 +50,10 @@ pub trait Dispatch<Block: RegBlock> {
         part: Part<Block::Field>,
         field: Block::Field,
         regs: &mut Block::Instance,
-    ) -> ControlFlow<CursorStep<'s, Block, I, D, S>, Writer<'s, Block::Field, I, D, S, B>>;
+    ) -> ControlFlow<
+        CursorStep<'s, Block, I, D, S>,
+        Writer<'s, Block::Field, I, D, S, B>,
+    >;
 }
 
 /// The intersection with one field, array element or padding run.
@@ -57,34 +68,35 @@ pub struct Part<F> {
 }
 
 impl<F> Part<F> {
-    pub const fn field(field: F, relative: usize, stride: usize, remaining: usize) -> Self {
+    pub const fn field(
+        field: F,
+        relative: usize,
+        stride: usize,
+        remaining: usize,
+    ) -> Self {
         let offset = relative % stride;
         let available = stride - offset;
         Self {
             field: Some(field),
             index: relative / stride,
             offset,
-            len: if remaining < available {
-                remaining
-            } else {
-                available
-            },
+            len: if remaining < available { remaining } else { available },
             width: stride,
             merged: false,
         }
     }
 
-    pub const fn padding(pos: usize, boundary: usize, remaining: usize) -> Self {
+    pub const fn padding(
+        pos: usize,
+        boundary: usize,
+        remaining: usize,
+    ) -> Self {
         let available = boundary - pos;
         Self {
             field: None,
             index: 0,
             offset: pos,
-            len: if remaining < available {
-                remaining
-            } else {
-                available
-            },
+            len: if remaining < available { remaining } else { available },
             width: 0,
             merged: false,
         }
@@ -112,11 +124,15 @@ pub(crate) struct State<F, B> {
 impl<F: Copy, B> State<F, B> {
     // Check for exhaustion before entering the block-specific decoder.
     #[inline(always)]
-    fn advance(&mut self, decode: impl FnOnce(usize, usize) -> Option<Part<F>>) -> Option<Part<F>> {
+    fn advance(
+        &mut self,
+        decode: impl FnOnce(usize, usize) -> Option<Part<F>>,
+    ) -> Option<Part<F>> {
         if self.consumed == self.prefix {
             return None;
         }
-        let part = decode(self.base + self.consumed, self.prefix - self.consumed)?;
+        let part =
+            decode(self.base + self.consumed, self.prefix - self.consumed)?;
         self.consumed += part.len;
         Some(part)
     }
@@ -126,7 +142,14 @@ impl<F: Copy, B> State<F, B> {
     }
 }
 
-pub(crate) struct Engine<'a, F, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, B> {
+pub(crate) struct Engine<
+    'a,
+    F,
+    I: AccessIndex,
+    D: ByteSink + ?Sized,
+    S: ByteSource + ?Sized,
+    B,
+> {
     request: Request<'a, I, D, S>,
     state: State<F, B>,
 }
@@ -136,8 +159,14 @@ pub(crate) enum Direction<R, W> {
     Write(W),
 }
 
-impl<'a, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, B: AsMut<[u8]>>
-    Engine<'a, F, I, D, S, B>
+impl<
+    'a,
+    F: Copy,
+    I: AccessIndex,
+    D: ByteSink + ?Sized,
+    S: ByteSource + ?Sized,
+    B: AsMut<[u8]>,
+> Engine<'a, F, I, D, S, B>
 {
     pub fn new(request: Request<'a, I, D, S>, size: usize, scratch: B) -> Self {
         let base = request.offset.try_into().unwrap_or(usize::MAX);
@@ -179,9 +208,7 @@ impl<'a, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, 
     // The only place the request direction is inspected.
     #[inline]
     pub fn direction(&mut self) -> Lent<'_, F, I, D, S, B> {
-        let View {
-            data, start, flags, ..
-        } = &mut self.request.view;
+        let View { data, start, flags, .. } = &mut self.request.view;
         let flags = flags.as_deref_mut();
         let state = &mut self.state;
         match data {
@@ -229,8 +256,14 @@ pub struct Writer<'s, F, I, D: ?Sized, S: ?Sized, B> {
 
 // Short borrows serve automatic transfers. Consuming forms lend a handle
 // for the rest of the step.
-impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, B: AsMut<[u8]>>
-    Reader<'s, F, I, D, S, B>
+impl<
+    's,
+    F: Copy,
+    I: AccessIndex,
+    D: ByteSink + ?Sized,
+    S: ByteSource + ?Sized,
+    B: AsMut<[u8]>,
+> Reader<'s, F, I, D, S, B>
 {
     #[inline]
     pub fn advance(
@@ -250,7 +283,10 @@ impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, 
         }
     }
 
-    fn into_view(self, part: Part<F>) -> (View<'s, &'s mut D>, &'s mut State<F, B>) {
+    fn into_view(
+        self,
+        part: Part<F>,
+    ) -> (View<'s, &'s mut D>, &'s mut State<F, B>) {
         let range = self.state.range(part);
         let view = View {
             data: self.dst,
@@ -294,10 +330,7 @@ impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, 
                 part.within(),
             )
         };
-        ReadTarget {
-            target,
-            marker: PhantomData,
-        }
+        ReadTarget { target, marker: PhantomData }
     }
 
     pub fn region(self, part: Part<F>) -> ReadRegion<'s, I, D, S> {
@@ -317,8 +350,14 @@ impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, 
     }
 }
 
-impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, B: AsMut<[u8]>>
-    Writer<'s, F, I, D, S, B>
+impl<
+    's,
+    F: Copy,
+    I: AccessIndex,
+    D: ByteSink + ?Sized,
+    S: ByteSource + ?Sized,
+    B: AsMut<[u8]>,
+> Writer<'s, F, I, D, S, B>
 {
     #[inline]
     pub fn advance(
@@ -346,7 +385,10 @@ impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, 
         }
     }
 
-    fn into_view(self, part: Part<F>) -> (View<'s, &'s S>, &'s mut State<F, B>) {
+    fn into_view(
+        self,
+        part: Part<F>,
+    ) -> (View<'s, &'s S>, &'s mut State<F, B>) {
         let range = self.state.range(part);
         let view = View {
             data: self.src,
@@ -368,12 +410,7 @@ impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, 
 
     #[inline]
     pub fn merge<T>(self, part: Part<F>) -> ReadTarget<'s, T, I, D, S> {
-        let State {
-            scratch,
-            pending,
-            ready,
-            ..
-        } = self.state;
+        let State { scratch, pending, ready, .. } = self.state;
         *pending = Some(part);
         *ready = false;
         ReadTarget {
@@ -395,10 +432,7 @@ impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, 
             src.data.read_at(src.start, &mut buf[part.within()]);
             Source::Merged(buf, src.flags)
         };
-        WriteSource {
-            source,
-            marker: PhantomData,
-        }
+        WriteSource { source, marker: PhantomData }
     }
 
     pub fn region(self, part: Part<F>) -> WriteRegion<'s, I, D, S> {
@@ -440,8 +474,7 @@ impl<'s, F: Copy, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized, 
         if part.is_full() {
             src.data.read_at(src.start, bytes.as_mut());
         } else {
-            src.data
-                .read_at(src.start, &mut bytes.as_mut()[part.within()]);
+            src.data.read_at(src.start, &mut bytes.as_mut()[part.within()]);
         }
         src.finish();
         T::from_bytes(bytes)

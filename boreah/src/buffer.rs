@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 use core::{fmt, ops::Range};
 
 mod sealed {
@@ -107,9 +111,15 @@ impl fmt::Display for RequestError {
         f.write_str(match self {
             Self::Empty => "empty transfer",
             Self::ShortBuffer => "transfer exceeds the available buffer",
-            Self::LengthOverflow => "transfer length does not fit the index type",
-            Self::AddressOverflow => "last byte address does not fit the index type",
-            Self::CoverageLengthMismatch => "coverage length differs from transfer length",
+            Self::LengthOverflow => {
+                "transfer length does not fit the index type"
+            }
+            Self::AddressOverflow => {
+                "last byte address does not fit the index type"
+            }
+            Self::CoverageLengthMismatch => {
+                "coverage length differs from transfer length"
+            }
             Self::AlreadyTracked => "request already has coverage",
             Self::RebaseUnderflow => "origin exceeds the request offset",
         })
@@ -254,8 +264,10 @@ impl<D: ByteSink + ?Sized> View<'_, &mut D> {
     pub fn fill(self, byte: u8) {
         let chunk = [byte; 64];
         for n in (0..self.len).step_by(chunk.len()) {
-            self.data
-                .write_at(self.start + n, &chunk[..chunk.len().min(self.len - n)]);
+            self.data.write_at(
+                self.start + n,
+                &chunk[..chunk.len().min(self.len - n)],
+            );
         }
         self.finish();
     }
@@ -312,7 +324,11 @@ impl<'a, I: AccessIndex> Request<'a, I> {
         Self::from_sink(offset, dst)
     }
     /// Read into the first `len` bytes of the destination.
-    pub fn read_len(offset: I, len: I, dst: &'a mut [u8]) -> Result<Self, RequestError> {
+    pub fn read_len(
+        offset: I,
+        len: I,
+        dst: &'a mut [u8],
+    ) -> Result<Self, RequestError> {
         Self::from_sink_len(offset, len, dst)
     }
     /// Write the complete source slice.
@@ -320,7 +336,11 @@ impl<'a, I: AccessIndex> Request<'a, I> {
         Self::from_source(offset, src)
     }
     /// Write only the first `len` bytes of the source.
-    pub fn write_len(offset: I, len: I, src: &'a [u8]) -> Result<Self, RequestError> {
+    pub fn write_len(
+        offset: I,
+        len: I,
+        src: &'a [u8],
+    ) -> Result<Self, RequestError> {
         Self::from_source_len(offset, len, src)
     }
 }
@@ -330,7 +350,11 @@ impl<'a, I: AccessIndex, D: ByteSink + ?Sized> Request<'a, I, D> {
         Self::new(offset, Io::Read(dst))
     }
     /// Read into a prefix of a custom destination.
-    pub fn from_sink_len(offset: I, len: I, dst: &'a mut D) -> Result<Self, RequestError> {
+    pub fn from_sink_len(
+        offset: I,
+        len: I,
+        dst: &'a mut D,
+    ) -> Result<Self, RequestError> {
         Self::new_len(offset, len, Io::Read(dst))
     }
 }
@@ -340,12 +364,18 @@ impl<'a, I: AccessIndex, S: ByteSource + ?Sized> Request<'a, I, [u8], S> {
         Self::new(offset, Io::Write(src))
     }
     /// Write from a prefix of a custom source.
-    pub fn from_source_len(offset: I, len: I, src: &'a S) -> Result<Self, RequestError> {
+    pub fn from_source_len(
+        offset: I,
+        len: I,
+        src: &'a S,
+    ) -> Result<Self, RequestError> {
         Self::new_len(offset, len, Io::Write(src))
     }
 }
 
-impl<'a, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> Request<'a, I, D, S> {
+impl<'a, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized>
+    Request<'a, I, D, S>
+{
     /// Use the full backing when a handler accepts both directions.
     /// The length and last byte address must both fit the index type.
     pub fn new(offset: I, io: Io<'a, D, S>) -> Result<Self, RequestError> {
@@ -355,7 +385,11 @@ impl<'a, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> Request<'
     }
 
     /// Use a prefix of the active backing. Construction never transfers bytes.
-    pub fn new_len(offset: I, len: I, io: Io<'a, D, S>) -> Result<Self, RequestError> {
+    pub fn new_len(
+        offset: I,
+        len: I,
+        io: Io<'a, D, S>,
+    ) -> Result<Self, RequestError> {
         let len = len.try_into().map_err(|_| RequestError::ShortBuffer)?;
         if len > io.available() {
             return Err(RequestError::ShortBuffer);
@@ -363,7 +397,11 @@ impl<'a, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> Request<'
         Self::checked(offset, len, io)
     }
 
-    fn checked(offset: I, len: usize, io: Io<'a, D, S>) -> Result<Self, RequestError> {
+    fn checked(
+        offset: I,
+        len: usize,
+        io: Io<'a, D, S>,
+    ) -> Result<Self, RequestError> {
         if len == 0 {
             return Err(RequestError::Empty);
         }
@@ -371,15 +409,7 @@ impl<'a, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> Request<'
         offset
             .checked_add_bytes(len - 1)
             .ok_or(RequestError::AddressOverflow)?;
-        Ok(Self {
-            offset,
-            view: View {
-                data: io,
-                start: 0,
-                len,
-                flags: None,
-            },
-        })
+        Ok(Self { offset, view: View { data: io, start: 0, len, flags: None } })
     }
     /// Starting byte offset relative to the current block.
     pub fn offset(&self) -> I {
@@ -395,7 +425,10 @@ impl<'a, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> Request<'
     }
 
     /// Attach and clear exactly one flag per requested byte.
-    pub fn track(mut self, coverage: &'a mut Coverage<'_>) -> Result<Self, RequestError> {
+    pub fn track(
+        mut self,
+        coverage: &'a mut Coverage<'_>,
+    ) -> Result<Self, RequestError> {
         if self.view.flags.is_some() {
             return Err(RequestError::AlreadyTracked);
         }
@@ -455,9 +488,7 @@ mod tests {
         let mut cursor = Engine::<(), _, _, _, _>::new(request, 32, []);
         assert!(cursor.has_remainder());
         assert!(cursor.all_handled());
-        let Direction::Write(mut writer) = cursor.direction() else {
-            panic!()
-        };
+        let Direction::Write(mut writer) = cursor.direction() else { panic!() };
         assert!(
             writer
                 .advance(|_, _| panic!("empty prefix reached the decoder"))

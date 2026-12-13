@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Resolve attribute defaults and validate the names that code generation will emit.
 
 use std::collections::{HashMap, HashSet};
@@ -9,7 +13,10 @@ use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
-use syn::{Attribute, Error, Fields, ItemStruct, Lit, LitStr, Meta, Result, Token, Type};
+use syn::{
+    Attribute, Error, Fields, ItemStruct, Lit, LitStr, Meta, Result, Token,
+    Type,
+};
 
 pub(crate) struct Config {
     pub item: ItemStruct,
@@ -44,14 +51,8 @@ pub(crate) enum Access {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Handling {
-    ManualWhole {
-        zero: bool,
-    },
-    Backed {
-        zero: bool,
-        notify_read: bool,
-        notify_write: bool,
-    },
+    ManualWhole { zero: bool },
+    Backed { zero: bool, notify_read: bool, notify_write: bool },
     Region,
 }
 
@@ -101,7 +102,9 @@ impl Field {
     pub fn notifies(&self, dir: Access) -> bool {
         match (self.handling, dir) {
             (Handling::Backed { notify_read, .. }, Access::Read) => notify_read,
-            (Handling::Backed { notify_write, .. }, Access::Write) => notify_write,
+            (Handling::Backed { notify_write, .. }, Access::Write) => {
+                notify_write
+            }
             _ => false,
         }
     }
@@ -115,7 +118,10 @@ enum Direction {
     WriteOnly(Option<u8>),
 }
 
-fn option_key(meta: &ParseNestedMeta, seen: &mut HashSet<String>) -> Result<String> {
+fn option_key(
+    meta: &ParseNestedMeta,
+    seen: &mut HashSet<String>,
+) -> Result<String> {
     let key = meta.path.require_ident()?.to_string();
     if !seen.insert(key.clone()) {
         return Err(meta.error(format!("duplicate `{key}` option")));
@@ -123,7 +129,10 @@ fn option_key(meta: &ParseNestedMeta, seen: &mut HashSet<String>) -> Result<Stri
     Ok(key)
 }
 
-fn set_direction(slot: &mut Option<Direction>, meta: ParseNestedMeta) -> Result<()> {
+fn set_direction(
+    slot: &mut Option<Direction>,
+    meta: ParseNestedMeta,
+) -> Result<()> {
     if slot.is_some() {
         return Err(meta.error("conflicting access directions"));
     }
@@ -134,11 +143,16 @@ fn set_direction(slot: &mut Option<Direction>, meta: ParseNestedMeta) -> Result<
                 if !arg.path.is_ident("fill") || fill.is_some() {
                     return Err(arg.error("expected a single `fill = byte`"));
                 }
-                fill = Some(match arg.value()?.parse::<Lit>()? {
-                    Lit::Int(n) if matches!(n.suffix(), "" | "u8") => n.base10_parse()?,
-                    Lit::Byte(b) => b.value(),
-                    _ => return Err(arg.error("expected a byte literal or integer from 0 to 255")),
-                });
+                fill =
+                    Some(match arg.value()?.parse::<Lit>()? {
+                        Lit::Int(n) if matches!(n.suffix(), "" | "u8") => {
+                            n.base10_parse()?
+                        }
+                        Lit::Byte(b) => b.value(),
+                        _ => return Err(arg.error(
+                            "expected a byte literal or integer from 0 to 255",
+                        )),
+                    });
                 Ok(())
             })?;
         }
@@ -206,7 +220,8 @@ fn validate_layout(item: &ItemStruct) -> Result<()> {
     // packing values, including constraints on nested aligned types.
     let mut repr_c = false;
     for attr in item.attrs.iter().filter(|a| a.path().is_ident("repr")) {
-        let hints = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+        let hints = attr
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
         repr_c |= hints.iter().any(|hint| hint.path().is_ident("C"));
     }
     if !repr_c {
@@ -280,11 +295,16 @@ pub(crate) fn parse(args: TokenStream, mut item: ItemStruct) -> Result<Config> {
             "read_only" | "write_only" => set_direction(&mut direction, meta)?,
             "module" => module = Some(meta.value()?.parse()?),
             "layout" => {
-                private = match meta.value()?.parse::<LitStr>()?.value().as_str() {
-                    "keep" => false,
-                    "private" => true,
-                    _ => return Err(meta.error("expected layout = \"keep\" or \"private\"")),
-                };
+                private =
+                    match meta.value()?.parse::<LitStr>()?.value().as_str() {
+                        "keep" => false,
+                        "private" => true,
+                        _ => {
+                            return Err(meta.error(
+                                "expected layout = \"keep\" or \"private\"",
+                            ));
+                        }
+                    };
             }
             "read" | "write" | "field" | "notify" | "step" | "exposed_step" => {
                 overrides.insert(key, meta.value()?.parse()?);
@@ -364,7 +384,11 @@ struct RawField {
     docs: Vec<Attribute>,
 }
 
-fn parse_field(field: &mut syn::Field, backed: bool, default: Direction) -> Result<Option<Field>> {
+fn parse_field(
+    field: &mut syn::Field,
+    backed: bool,
+    default: Direction,
+) -> Result<Option<Field>> {
     let raw = extract_field_attrs(field)?;
     let member = field.ident.as_ref().expect("named fields");
     resolve_field(member, &field.ty, raw, backed, default)
@@ -445,7 +469,9 @@ fn resolve_field(
     let error = |message| Error::new(member.span(), message);
     if raw.seen.contains("padding") {
         if raw.seen.len() > 1 {
-            return Err(error("`padding` cannot be combined with other reg options"));
+            return Err(error(
+                "`padding` cannot be combined with other reg options",
+            ));
         }
         return Ok(None);
     }
@@ -477,7 +503,11 @@ fn resolve_field(
             "write-only fields cannot have `read_name` or `notify(read)`",
         ));
     }
-    if !writable && (raw.write.is_some() || raw.notify_write || raw.partial_zero.is_some()) {
+    if !writable
+        && (raw.write.is_some()
+            || raw.notify_write
+            || raw.partial_zero.is_some())
+    {
         return Err(error(
             "read-only fields cannot have `write_name`, `notify(write)` or `partial_write`",
         ));
@@ -490,7 +520,9 @@ fn resolve_field(
 
     let fill = match (direction, default) {
         (Direction::WriteOnly(Some(byte)), _)
-        | (Direction::WriteOnly(None), Direction::WriteOnly(Some(byte))) => byte,
+        | (Direction::WriteOnly(None), Direction::WriteOnly(Some(byte))) => {
+            byte
+        }
         _ => 0,
     };
     let name = match raw.name {
@@ -566,7 +598,8 @@ mod tests {
             },
         )
         .unwrap();
-        let [sizes, flags, window, events, irq] = config.fields.as_slice() else {
+        let [sizes, flags, window, events, irq] = config.fields.as_slice()
+        else {
             panic!()
         };
         assert!(sizes.indexed);

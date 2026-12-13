@@ -1,8 +1,14 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 use core::{fmt, marker::PhantomData, ops::Range};
 
 use crate::buffer::{View, index};
 use crate::value::check_width;
-use crate::{AccessIndex, ByteArray, ByteSink, ByteSource, Io, RegisterValue, Request};
+use crate::{
+    AccessIndex, ByteArray, ByteSink, ByteSource, Io, RegisterValue, Request,
+};
 
 type In<T> = fn(T);
 type Out<T> = fn() -> T;
@@ -32,7 +38,9 @@ pub struct ReadTarget<
     pub(crate) marker: PhantomData<(In<T>, I, Peer<S>)>,
 }
 
-impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> ReadTarget<'_, T, I, D, S> {
+impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized>
+    ReadTarget<'_, T, I, D, S>
+{
     /// Declared width of the field value in bytes.
     pub fn width(&self) -> usize {
         size_of::<T>()
@@ -105,7 +113,11 @@ impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> ReadTarget
     }
 
     #[inline]
-    fn supply(self, encode: impl FnOnce(&mut [u8]), direct: impl FnOnce(View<'_, &mut D>)) {
+    fn supply(
+        self,
+        encode: impl FnOnce(&mut [u8]),
+        direct: impl FnOnce(View<'_, &mut D>),
+    ) {
         match self.target {
             Target::Direct(dst) => direct(dst),
             Target::Partial(dst, scratch, within) => {
@@ -166,7 +178,9 @@ pub struct WriteSource<
     pub(crate) source: Source<'a, S>,
     pub(crate) marker: PhantomData<(Out<T>, I, Peer<D>)>,
 }
-impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> WriteSource<'_, T, I, D, S> {
+impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized>
+    WriteSource<'_, T, I, D, S>
+{
     /// Declared width of the field value in bytes.
     pub fn width(&self) -> usize {
         size_of::<T>()
@@ -215,18 +229,14 @@ impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> fmt::Debug
     for ReadTarget<'_, T, I, D, S>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReadTarget")
-            .field("width", &self.width())
-            .finish()
+        f.debug_struct("ReadTarget").field("width", &self.width()).finish()
     }
 }
 impl<T, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> fmt::Debug
     for WriteSource<'_, T, I, D, S>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WriteSource")
-            .field("width", &self.width())
-            .finish()
+        f.debug_struct("WriteSource").field("width", &self.width()).finish()
     }
 }
 
@@ -286,7 +296,9 @@ span!(
 
 macro_rules! region {
     ($name:ident, $io:ident) => {
-        impl<I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized> $name<'_, I, D, S> {
+        impl<I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized>
+            $name<'_, I, D, S>
+        {
             /// Field-relative starting byte offset as `usize`.
             pub fn offset_usize(&self) -> usize {
                 self.offset
@@ -299,7 +311,9 @@ macro_rules! region {
             pub fn request(&mut self) -> Request<'_, I, D, S> {
                 Request {
                     offset: self.offset(),
-                    view: self.view.sub(0..self.view.len, |data| Io::$io(*data)),
+                    view: self
+                        .view
+                        .sub(0..self.view.len, |data| Io::$io(*data)),
                 }
             }
         }

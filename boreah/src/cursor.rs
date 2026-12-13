@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 use core::ops::ControlFlow::{self, Break, Continue};
 use core::{convert::Infallible, marker::PhantomData};
 
@@ -23,9 +27,19 @@ pub trait RegBlock: Sized {
     /// Field identity enum.
     type Field: Copy;
     /// Manual read operations, including the first phase of an RMW write.
-    type Read<'a, I: AccessIndex, D: ByteSink + ?Sized + 'a, S: ByteSource + ?Sized + 'a>;
+    type Read<
+        'a,
+        I: AccessIndex,
+        D: ByteSink + ?Sized + 'a,
+        S: ByteSource + ?Sized + 'a,
+    >;
     /// Manual write operations.
-    type Write<'a, I: AccessIndex, D: ByteSink + ?Sized + 'a, S: ByteSource + ?Sized + 'a>;
+    type Write<
+        'a,
+        I: AccessIndex,
+        D: ByteSink + ?Sized + 'a,
+        S: ByteSource + ?Sized + 'a,
+    >;
     /// Notifications of completed stored accesses, or [`Infallible`] for manual blocks.
     type Notify;
     /// The instance passed to `next_with`: the block itself when backed, otherwise `()`.
@@ -40,7 +54,12 @@ pub trait RegBlock: Sized {
     type __Dispatch: Dispatch<Self>;
 
     /// Create a cursor with inline scratch.
-    fn access<'a, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized>(
+    fn access<
+        'a,
+        I: AccessIndex,
+        D: ByteSink + ?Sized,
+        S: ByteSource + ?Sized,
+    >(
         request: Request<'a, I, D, S>,
     ) -> Cursor<'a, Self, I, D, S> {
         Cursor::new(request, Self::Scratch::zeroed())
@@ -54,7 +73,13 @@ pub trait RegBlock: Sized {
     /// for an indexed field. Regions, padding and
     /// automatic fields contribute zero. Automatic conversions can still
     /// use temporary stack space proportional to the stored value.
-    fn access_with_scratch<'a, 's, I: AccessIndex, D: ByteSink + ?Sized, S: ByteSource + ?Sized>(
+    fn access_with_scratch<
+        'a,
+        's,
+        I: AccessIndex,
+        D: ByteSink + ?Sized,
+        S: ByteSource + ?Sized,
+    >(
         request: Request<'a, I, D, S>,
         scratch: &'s mut Self::Scratch,
     ) -> BorrowedCursor<'a, 's, Self, I, D, S> {
@@ -75,12 +100,23 @@ mod sealed {
 /// How a [`Cursor`] treats padding.
 pub trait PaddingMode: sealed::Mode {
     /// Payload of [`Step::Padding`].
-    type Padding<'s, I: AccessIndex, D: ByteSink + ?Sized + 's, S: ByteSource + ?Sized + 's>;
+    type Padding<
+        's,
+        I: AccessIndex,
+        D: ByteSink + ?Sized + 's,
+        S: ByteSource + ?Sized + 's,
+    >;
 
     // Both directions choose between a short borrow for an automatic
     // transfer and consuming the side to lend the padding handle.
     #[doc(hidden)]
-    fn __padding<'s, I: AccessIndex, D: ByteSink + ?Sized + 's, S: ByteSource + ?Sized + 's, T>(
+    fn __padding<
+        's,
+        I: AccessIndex,
+        D: ByteSink + ?Sized + 's,
+        S: ByteSource + ?Sized + 's,
+        T,
+    >(
         side: T,
         auto: impl FnOnce(&mut T),
         expose: impl FnOnce(T) -> Padding<'s, I, D, S>,
@@ -94,10 +130,20 @@ pub enum AutoPadding {}
 pub enum ExposedPadding {}
 
 impl PaddingMode for AutoPadding {
-    type Padding<'s, I: AccessIndex, D: ByteSink + ?Sized + 's, S: ByteSource + ?Sized + 's> =
-        Infallible;
+    type Padding<
+        's,
+        I: AccessIndex,
+        D: ByteSink + ?Sized + 's,
+        S: ByteSource + ?Sized + 's,
+    > = Infallible;
 
-    fn __padding<'s, I: AccessIndex, D: ByteSink + ?Sized + 's, S: ByteSource + ?Sized + 's, T>(
+    fn __padding<
+        's,
+        I: AccessIndex,
+        D: ByteSink + ?Sized + 's,
+        S: ByteSource + ?Sized + 's,
+        T,
+    >(
         mut side: T,
         auto: impl FnOnce(&mut T),
         _: impl FnOnce(T) -> Padding<'s, I, D, S>,
@@ -108,10 +154,20 @@ impl PaddingMode for AutoPadding {
 }
 
 impl PaddingMode for ExposedPadding {
-    type Padding<'s, I: AccessIndex, D: ByteSink + ?Sized + 's, S: ByteSource + ?Sized + 's> =
-        Padding<'s, I, D, S>;
+    type Padding<
+        's,
+        I: AccessIndex,
+        D: ByteSink + ?Sized + 's,
+        S: ByteSource + ?Sized + 's,
+    > = Padding<'s, I, D, S>;
 
-    fn __padding<'s, I: AccessIndex, D: ByteSink + ?Sized + 's, S: ByteSource + ?Sized + 's, T>(
+    fn __padding<
+        's,
+        I: AccessIndex,
+        D: ByteSink + ?Sized + 's,
+        S: ByteSource + ?Sized + 's,
+        T,
+    >(
         side: T,
         _: impl FnOnce(&mut T),
         expose: impl FnOnce(T) -> Padding<'s, I, D, S>,
@@ -121,20 +177,28 @@ impl PaddingMode for ExposedPadding {
 }
 
 /// The step yielded by a [`Cursor`] over block `B` in padding mode `M`.
-pub type CursorStep<'s, B, I = usize, D = [u8], S = [u8], M = AutoPadding> = Step<
-    <B as RegBlock>::Read<'s, I, D, S>,
-    <B as RegBlock>::Write<'s, I, D, S>,
-    <B as RegBlock>::Notify,
-    <M as PaddingMode>::Padding<'s, I, D, S>,
->;
+pub type CursorStep<'s, B, I = usize, D = [u8], S = [u8], M = AutoPadding> =
+    Step<
+        <B as RegBlock>::Read<'s, I, D, S>,
+        <B as RegBlock>::Write<'s, I, D, S>,
+        <B as RegBlock>::Notify,
+        <M as PaddingMode>::Padding<'s, I, D, S>,
+    >;
 
 /// A [`Cursor`] returned by [`RegBlock::access_with_scratch`].
 ///
 /// The request lifetime `'a` is independent of the scratch borrow `'s`.
 /// [`Cursor::into_remainder`] releases the scratch while preserving the
 /// request's backing for the next block.
-pub type BorrowedCursor<'a, 's, B, I = usize, D = [u8], S = [u8], M = AutoPadding> =
-    Cursor<'a, B, I, D, S, &'s mut <B as RegBlock>::Scratch, M>;
+pub type BorrowedCursor<
+    'a,
+    's,
+    B,
+    I = usize,
+    D = [u8],
+    S = [u8],
+    M = AutoPadding,
+> = Cursor<'a, B, I, D, S, &'s mut <B as RegBlock>::Scratch, M>;
 
 /// Lends one operation at a time in increasing address order.
 ///
@@ -174,7 +238,10 @@ macro_rules! drive {
         loop {
             let part = $side.advance(B::__Dispatch::part)?;
             let flow = match part.field {
-                Some(field) => B::__Dispatch::$dispatch($side, part, field, $regs).map_break(widen),
+                Some(field) => {
+                    B::__Dispatch::$dispatch($side, part, field, $regs)
+                        .map_break(widen)
+                }
                 None => M::__padding(
                     $side,
                     |side| side.auto_padding(part),
@@ -221,7 +288,10 @@ where
     }
 
     #[inline]
-    fn drive(&mut self, regs: &mut B::Instance) -> Option<CursorStep<'_, B, I, D, S, M>> {
+    fn drive(
+        &mut self,
+        regs: &mut B::Instance,
+    ) -> Option<CursorStep<'_, B, I, D, S, M>> {
         match self.engine.direction() {
             Direction::Read(mut reader) => drive!(reader, regs, read),
             Direction::Write(mut writer) => drive!(writer, regs, write),
@@ -262,7 +332,10 @@ where
     /// instance each time. The step borrows only the cursor, so the instance
     /// can be updated while handling it.
     #[inline]
-    pub fn next_with(&mut self, regs: &mut B) -> Option<CursorStep<'_, B, I, D, S, M>> {
+    pub fn next_with(
+        &mut self,
+        regs: &mut B,
+    ) -> Option<CursorStep<'_, B, I, D, S, M>> {
         self.drive(regs)
     }
 }
@@ -292,10 +365,7 @@ where
     /// Yield contiguous padding spans as steps instead of handling them
     /// automatically. Affects only padding not yet processed.
     pub fn expose_padding(self) -> Cursor<'a, B, I, D, S, Buf, ExposedPadding> {
-        Cursor {
-            engine: self.engine,
-            mode: PhantomData,
-        }
+        Cursor { engine: self.engine, mode: PhantomData }
     }
 }
 

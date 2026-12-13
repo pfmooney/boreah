@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Run with `cargo bench -p boreah --bench access`. Inspect the entry
 //! points with `cargo rustc -p boreah --release --bench access -- --emit=asm`.
 use boreah::{Request, Step, reg_block};
@@ -54,7 +58,8 @@ fn interleaved_read(regs: &mut Interleaved, pos: usize) -> [u8; 4] {
 
 #[inline(never)]
 fn interleaved_write(regs: &mut Interleaved, pos: usize, value: u32) {
-    Interleaved::access(Request::write(pos, &value.to_ne_bytes()).unwrap()).apply(regs);
+    Interleaved::access(Request::write(pos, &value.to_ne_bytes()).unwrap())
+        .apply(regs);
 }
 
 #[inline(never)]
@@ -94,13 +99,8 @@ fn measure<T>(name: &str, mut run: impl FnMut(usize) -> T) {
 
 fn main() {
     // Taking the function pointer keeps the folded result visible in assembly.
-    assert_eq!(
-        black_box(known_lookup as fn() -> _)(),
-        Some(SmallField::High)
-    );
-    measure("dynamic sparse lookup", |i| {
-        dynamic_lookup(i % Sparse::SIZE)
-    });
+    assert_eq!(black_box(known_lookup as fn() -> _)(), Some(SmallField::High));
+    measure("dynamic sparse lookup", |i| dynamic_lookup(i % Sparse::SIZE));
     measure("small aligned write", |i| {
         small_write(black_box((i % 2) * 2), black_box(&[1, 2]))
     });
@@ -109,7 +109,9 @@ fn main() {
     });
     measure("sparse read", |i| {
         let mut bytes = [0; 4];
-        let mut c = Sparse::access(Request::read(i % Sparse::SIZE, &mut bytes).unwrap());
+        let mut c = Sparse::access(
+            Request::read(i % Sparse::SIZE, &mut bytes).unwrap(),
+        );
         while let Some(Step::Read(r)) = c.next() {
             r.fill(1);
         }
@@ -128,7 +130,8 @@ fn main() {
     });
     measure("indexed read", |i| {
         let mut bytes = [0; 4];
-        let mut c = Bank::access(Request::read(i % Bank::SIZE, &mut bytes).unwrap());
+        let mut c =
+            Bank::access(Request::read(i % Bank::SIZE, &mut bytes).unwrap());
         while let Some(Step::Read(BankRead::Entries(i, out))) = c.next() {
             out.set(i as u32);
         }

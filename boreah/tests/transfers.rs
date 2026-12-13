@@ -1,8 +1,12 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 use std::cell::RefCell;
 
 use boreah::{
-    AccessIndex, ByteBuffer, ByteSink, ByteSource, Coverage, Io, Request, RequestError,
-    RequestError::*, Step, reg_block,
+    AccessIndex, ByteBuffer, ByteSink, ByteSource, Coverage, Io, Request,
+    RequestError, RequestError::*, Step, reg_block,
 };
 
 #[reg_block]
@@ -23,7 +27,8 @@ struct Regs {
 }
 
 #[test]
-fn borrowed_scratch_can_be_reused_for_the_remainder() -> Result<(), RequestError> {
+fn borrowed_scratch_can_be_reused_for_the_remainder() -> Result<(), RequestError>
+{
     fn access<'a, 's, B: boreah::RegBlock>(
         request: Request<'a, u16>,
         scratch: &'s mut B::Scratch,
@@ -33,7 +38,8 @@ fn borrowed_scratch_can_be_reused_for_the_remainder() -> Result<(), RequestError
 
     let mut dst = [0; 2];
     let mut scratch = [0; Channel::SCRATCH_SIZE];
-    let mut first = access::<Channel>(Request::read(3u16, &mut dst)?, &mut scratch);
+    let mut first =
+        access::<Channel>(Request::read(3u16, &mut dst)?, &mut scratch);
     let Some(Step::Read(ChannelRead::Count(out))) = first.next() else {
         panic!()
     };
@@ -50,13 +56,15 @@ fn borrowed_scratch_can_be_reused_for_the_remainder() -> Result<(), RequestError
 }
 
 #[test]
-fn crossing_write_lends_exact_views_and_reports_skipped_child_bytes() -> Result<(), RequestError> {
+fn crossing_write_lends_exact_views_and_reports_skipped_child_bytes()
+-> Result<(), RequestError> {
     assert_eq!(Regs::SCRATCH_SIZE, 4);
     assert_eq!(Channel::SCRATCH_SIZE, 2);
     let src = [0xaa, 0xbb, 1, 2, 3, 4, 5, 6];
     let mut flags = [true; 8];
     let mut coverage = Coverage::new(&mut flags);
-    let mut cursor = Regs::access(Request::write(2u16, &src)?.track(&mut coverage)?);
+    let mut cursor =
+        Regs::access(Request::write(2u16, &src)?.track(&mut coverage)?);
     let Some(Step::Read(RegsRead::Control(out))) = cursor.next() else {
         panic!()
     };
@@ -77,10 +85,7 @@ fn crossing_write_lends_exact_views_and_reports_skipped_child_bytes() -> Result<
         panic!()
     };
     assert_eq!(input.get().to_ne_bytes(), [1, 2]);
-    assert!(matches!(
-        child.next(),
-        Some(Step::Write(ChannelWrite::Count(_)))
-    ));
+    assert!(matches!(child.next(), Some(Step::Write(ChannelWrite::Count(_)))));
     assert!(child.next().is_none());
     assert!(!part.all_handled());
 
@@ -131,12 +136,15 @@ fn partial_child_write_runs_two_merges() -> Result<(), RequestError> {
 }
 
 #[test]
-fn manual_region_marks_are_relative_to_the_lent_slice() -> Result<(), RequestError> {
+fn manual_region_marks_are_relative_to_the_lent_slice()
+-> Result<(), RequestError> {
     let mut dst = [0; 514];
     let start = dst.as_mut_ptr();
     let mut flags = [true; 512];
     let mut coverage = Coverage::new(&mut flags);
-    let mut cursor = Regs::access(Request::read_len(40u32, 512, &mut dst)?.track(&mut coverage)?);
+    let mut cursor = Regs::access(
+        Request::read_len(40u32, 512, &mut dst)?.track(&mut coverage)?,
+    );
     let Some(Step::Read(RegsRead::Window(mut part))) = cursor.next() else {
         panic!()
     };
@@ -165,11 +173,14 @@ struct Page {
 
 #[test]
 fn forward_or_discard_a_fixed_suffix() -> Result<(), RequestError> {
-    for (finish_prefix, forward) in [(true, true), (true, false), (false, true)] {
+    for (finish_prefix, forward) in [(true, true), (true, false), (false, true)]
+    {
         let mut dst = [9; 4];
         let mut flags = [true; 4];
         let mut coverage = Coverage::new(&mut flags);
-        let mut cursor = Page::access(Request::read(6usize, &mut dst)?.track(&mut coverage)?);
+        let mut cursor = Page::access(
+            Request::read(6usize, &mut dst)?.track(&mut coverage)?,
+        );
         assert!(cursor.has_remainder());
         if finish_prefix {
             let Some(Step::Read(PageRead::Bytes(out))) = cursor.next() else {
@@ -184,9 +195,7 @@ fn forward_or_discard_a_fixed_suffix() -> Result<(), RequestError> {
         if forward {
             let mut reserved = Page::access(rest.rebase(Page::SIZE)?);
             assert!(!reserved.has_remainder());
-            let Some(Step::Read(reg)) = reserved.next() else {
-                panic!()
-            };
+            let Some(Step::Read(reg)) = reserved.next() else { panic!() };
             reg.fill(0xff);
             assert!(reserved.next().is_none());
         }
@@ -213,7 +222,10 @@ impl ByteSource for Zeros {
     }
 }
 
-fn check_limits<I: AccessIndex>(max: I, penultimate: I) -> Result<(), RequestError> {
+fn check_limits<I: AccessIndex>(
+    max: I,
+    penultimate: I,
+) -> Result<(), RequestError> {
     let n = |v: usize| I::try_from(v).ok().unwrap();
     let mut dst = [0; 2];
     assert_eq!(Request::read(max, &mut dst).err(), Some(AddressOverflow));
@@ -224,9 +236,7 @@ fn check_limits<I: AccessIndex>(max: I, penultimate: I) -> Result<(), RequestErr
     assert_eq!((rest.offset(), rest.len()), (penultimate, n(2)));
     let mut exact = Page::access(rest.rebase(max.checked_sub(n(7)).unwrap())?);
     assert!(!exact.has_remainder());
-    let Some(Step::Read(reg)) = exact.next() else {
-        panic!()
-    };
+    let Some(Step::Read(reg)) = exact.next() else { panic!() };
     reg.fill(0);
     let Some(Step::Write(PageWrite::Bytes(input))) = exact.next() else {
         panic!()
@@ -260,15 +270,14 @@ fn check_limits<I: AccessIndex>(max: I, penultimate: I) -> Result<(), RequestErr
         Request::write_len(n(0), n(3), &dst).err(),
         Request::from_sink_len(n(0), n(13), &mut sink).err(),
         Request::from_source_len(n(0), n(13), &src).err(),
-        Request::<I, Split, Source>::new_len(n(0), n(13), Io::Read(&mut sink)).err(),
-        Request::<I, Split, Source>::new_len(n(0), n(13), Io::Write(&src)).err(),
+        Request::<I, Split, Source>::new_len(n(0), n(13), Io::Read(&mut sink))
+            .err(),
+        Request::<I, Split, Source>::new_len(n(0), n(13), Io::Write(&src))
+            .err(),
     ] {
         assert_eq!(error, Some(ShortBuffer));
     }
-    assert_eq!(
-        Request::from_sink(max, &mut sink).err(),
-        Some(AddressOverflow)
-    );
+    assert_eq!(Request::from_sink(max, &mut sink).err(), Some(AddressOverflow));
     assert_eq!(Request::from_source(max, &src).err(), Some(AddressOverflow));
     assert!(sink.calls.is_empty());
     assert!(src.calls.borrow().is_empty());
@@ -293,7 +302,8 @@ fn checked_constructors_and_high_addresses() -> Result<(), RequestError> {
 }
 
 #[test]
-fn tracking_rejects_a_mismatch_and_prioritizes_inherited_coverage() -> Result<(), RequestError> {
+fn tracking_rejects_a_mismatch_and_prioritizes_inherited_coverage()
+-> Result<(), RequestError> {
     let mut other_flags = [true; 3];
     let mut other = Coverage::new(&mut other_flags);
     let req = Request::write(6u8, &[0; 4])?;
@@ -380,7 +390,8 @@ fn transfer<D: ByteSink + ?Sized, S: ByteSource + ?Sized>(
     let mut flags = [false; 11];
     let mut coverage = Coverage::new(&mut flags);
     let mut scratch = [0xa5; Frame::SCRATCH_SIZE];
-    let mut frame = Frame::access_with_scratch(req.track(&mut coverage)?, &mut scratch);
+    let mut frame =
+        Frame::access_with_scratch(req.track(&mut coverage)?, &mut scratch);
     for (i, expected) in [(0, 3..6), (1, 0..6)] {
         let handled = match frame.next().unwrap() {
             Step::Read(FrameRead::Chunks(index, mut part)) => {
@@ -429,15 +440,13 @@ fn run_chunk<D: ByteSink + ?Sized, S: ByteSource + ?Sized>(
 const INPUT: [u8; 12] = *b"abcdefghijkl";
 const EXPECTED: [u8; 12] = *b"abc\xee\xeefghijkl";
 
-fn round_trip<B: ByteSource + ByteSink + ?Sized>(buf: &mut B) -> Result<(), RequestError> {
+fn round_trip<B: ByteSource + ByteSink + ?Sized>(
+    buf: &mut B,
+) -> Result<(), RequestError> {
     assert_eq!(buf.len(), 12);
     let mut data = [[0; 4]; 2];
     let mut status = 0;
-    transfer(
-        Request::from_source_len(3, 11, buf)?,
-        &mut data,
-        &mut status,
-    )?;
+    transfer(Request::from_source_len(3, 11, buf)?, &mut data, &mut status)?;
     assert_eq!(data, [*b"\0abc", *b"fghi"]);
     assert_eq!(status.to_ne_bytes(), *b"jk");
     buf.write_at(0, &[0; 11]);
@@ -445,7 +454,8 @@ fn round_trip<B: ByteSource + ByteSink + ?Sized>(buf: &mut B) -> Result<(), Requ
 }
 
 #[test]
-fn nested_transfers_preserve_both_backing_types_and_absolute_indices() -> Result<(), RequestError> {
+fn nested_transfers_preserve_both_backing_types_and_absolute_indices()
+-> Result<(), RequestError> {
     assert_eq!(Frame::SCRATCH_SIZE, 0);
     let mut array = INPUT;
     round_trip(&mut array)?;
@@ -455,13 +465,11 @@ fn nested_transfers_preserve_both_backing_types_and_absolute_indices() -> Result
     assert_eq!(slice, EXPECTED);
 
     let banks = [*b"acegik", *b"bdfhjl"];
-    let src = Source {
-        banks,
-        ..Source::default()
-    };
+    let src = Source { banks, ..Source::default() };
     let mut data = [[0; 4]; 2];
     let mut status = 0;
-    let req: Request<'_, u16, Split, Source> = Request::new_len(3, 11, Io::Write(&src))?;
+    let req: Request<'_, u16, Split, Source> =
+        Request::new_len(3, 11, Io::Write(&src))?;
     transfer(req, &mut data, &mut status)?;
     assert_eq!(src.banks, banks);
     assert_eq!(*src.calls.borrow(), [(0, 3), (5, 4), (9, 2)]);
@@ -470,7 +478,8 @@ fn nested_transfers_preserve_both_backing_types_and_absolute_indices() -> Result
 
     let mut sink = Split::default();
     sink.banks[1][5] = b'l';
-    let req: Request<'_, u16, Split, Source> = Request::new_len(3, 11, Io::Read(&mut sink))?;
+    let req: Request<'_, u16, Split, Source> =
+        Request::new_len(3, 11, Io::Read(&mut sink))?;
     transfer(req, &mut data, &mut status)?;
     assert_eq!(sink.calls, [(0, 3), (3, 2), (5, 4), (9, 2)]);
     let bytes: [u8; 12] = std::array::from_fn(|i| sink.banks[i % 2][i / 2]);
@@ -479,7 +488,8 @@ fn nested_transfers_preserve_both_backing_types_and_absolute_indices() -> Result
 }
 
 #[test]
-fn formatting_reports_coordinates_without_access_or_acknowledgment() -> Result<(), RequestError> {
+fn formatting_reports_coordinates_without_access_or_acknowledgment()
+-> Result<(), RequestError> {
     let src = Source::default();
     let mut flags = [true; 2];
     let mut coverage = Coverage::new(&mut flags);
@@ -490,9 +500,7 @@ fn formatting_reports_coordinates_without_access_or_acknowledgment() -> Result<(
     for item in ["Write", "Chunks", "index: 1", "offset: 3", "length: 2"] {
         assert!(trace.contains(item), "{trace}");
     }
-    let Step::Write(FrameWrite::Chunks(1, mut part)) = step else {
-        panic!()
-    };
+    let Step::Write(FrameWrite::Chunks(1, mut part)) = step else { panic!() };
     let mut chunk = Chunk::access(part.request()).expose_padding();
     let read = chunk.next().unwrap();
     let trace = format!("{read:?}");
@@ -508,7 +516,8 @@ fn formatting_reports_coordinates_without_access_or_acknowledgment() -> Result<(
     assert!(src.calls.borrow().is_empty());
 
     let mut sink = Split::default();
-    let req: Request<'_, u16, Split, Source> = Request::new(1, Io::Read(&mut sink))?;
+    let req: Request<'_, u16, Split, Source> =
+        Request::new(1, Io::Read(&mut sink))?;
     let mut chunk = Chunk::access(req).expose_padding();
     let trace = format!("{:?}", chunk.next().unwrap());
     for item in ["ReadPadding", "block_offset: 1", "length: 1"] {
@@ -523,7 +532,8 @@ fn formatting_reports_coordinates_without_access_or_acknowledgment() -> Result<(
 }
 
 #[test]
-fn repeated_tracking_never_resets_a_prefix_or_suffix() -> Result<(), RequestError> {
+fn repeated_tracking_never_resets_a_prefix_or_suffix()
+-> Result<(), RequestError> {
     let mut original = [true; 4];
     let mut first = Coverage::new(&mut original);
     let mut replacement = [true; 4];
@@ -536,9 +546,7 @@ fn repeated_tracking_never_resets_a_prefix_or_suffix() -> Result<(), RequestErro
     let mut dst = [0; 4];
     let request = Request::read(6usize, &mut dst)?.track(&mut first)?;
     let mut cursor = Page::access(request);
-    let Some(Step::Read(r)) = cursor.next() else {
-        panic!()
-    };
+    let Some(Step::Read(r)) = cursor.next() else { panic!() };
     r.fill(0xef);
     let tail = cursor.into_remainder().unwrap();
     assert_eq!(tail.track(&mut second).err(), Some(AlreadyTracked));
@@ -577,7 +585,9 @@ fn coverage_metadata_debug_and_write_len() -> Result<(), RequestError> {
     assert!(format!("{coverage:?}").contains("Coverage"));
 
     let src = [0x11, 0x22, 0x99, 0x88];
-    let mut cursor = Channel::access(Request::write_len(0u16, 2, &src)?.track(&mut coverage)?);
+    let mut cursor = Channel::access(
+        Request::write_len(0u16, 2, &src)?.track(&mut coverage)?,
+    );
     let Some(Step::Write(ChannelWrite::Status(input))) = cursor.next() else {
         panic!()
     };
@@ -603,7 +613,9 @@ fn lend_region_to_handler_with_a_shared_lifetime() -> Result<(), RequestError> {
     }
 
     // Each step must be able to shorten the lifetime of the borrowed source.
-    fn take<'a>(region: boreah::WriteRegion<'a, usize, [u8], Memory<'a>>) -> [u8; 2] {
+    fn take<'a>(
+        region: boreah::WriteRegion<'a, usize, [u8], Memory<'a>>,
+    ) -> [u8; 2] {
         let mut bytes = [0; 2];
         region.copy_to(&mut bytes);
         bytes

@@ -41,7 +41,8 @@ impl Device {
         assert!(!cursor.has_remainder());
 
         while let Some(step) = cursor.next_with(&mut self.header) {
-            let selected = self.queues.get_mut(self.header.queue_select as usize);
+            let selected =
+                self.queues.get_mut(self.header.queue_select as usize);
             match (step, selected) {
                 (Step::Notify(event), _) => self.handle_notification(event),
 
@@ -55,7 +56,9 @@ impl Device {
                 (Step::Write(HeaderWrite::QueuePfn(input)), Some(queue)) => {
                     queue.address = u64::from(input.get()) << 12;
                 }
-                (Step::Read(HeaderRead::QueueSize(out)), Some(queue)) => out.set(queue.size),
+                (Step::Read(HeaderRead::QueueSize(out)), Some(queue)) => {
+                    out.set(queue.size)
+                }
             }
         }
     }
@@ -82,10 +85,7 @@ fn main() -> Result<(), RequestError> {
             isr_status: 1,
             ..Header::default()
         },
-        queues: [128, 256].map(|size| Queue {
-            size,
-            ..Queue::default()
-        }),
+        queues: [128, 256].map(|size| Queue { size, ..Queue::default() }),
     };
 
     // Select queue 1, read its size and set its page frame number.

@@ -21,10 +21,12 @@ impl Board {
         while let Some(step) = cursor.next() {
             match step {
                 Step::Read(BoardRead::Channels(i, mut part)) => {
-                    Channel::access(part.request()).apply(&mut self.channels[i]);
+                    Channel::access(part.request())
+                        .apply(&mut self.channels[i]);
                 }
                 Step::Write(BoardWrite::Channels(i, mut part)) => {
-                    Channel::access(part.request()).apply(&mut self.channels[i]);
+                    Channel::access(part.request())
+                        .apply(&mut self.channels[i]);
                 }
             }
         }
@@ -34,12 +36,8 @@ impl Board {
 fn main() -> Result<(), RequestError> {
     let mut board = Board {
         channels: [
-            Channel {
-                count: u16::from_ne_bytes([1, 2]),
-            },
-            Channel {
-                count: u16::from_ne_bytes([3, 4]),
-            },
+            Channel { count: u16::from_ne_bytes([1, 2]) },
+            Channel { count: u16::from_ne_bytes([3, 4]) },
         ],
     };
 

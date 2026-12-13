@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Boreah helps you emulate the registers of a virtual device.
 //!
 //! Emulating a write to a single, naturally aligned register is often
@@ -390,13 +394,16 @@ mod value;
 
 pub use boreah_macros::reg_block;
 pub use buffer::{
-    AccessIndex, ByteBuffer, ByteSink, ByteSource, Coverage, Io, Request, RequestError,
+    AccessIndex, ByteBuffer, ByteSink, ByteSource, Coverage, Io, Request,
+    RequestError,
 };
 pub use cursor::{
-    AutoPadding, Automatic, BorrowedCursor, Cursor, CursorStep, ExposedPadding, PaddingMode,
-    RegBlock,
+    AutoPadding, Automatic, BorrowedCursor, Cursor, CursorStep, ExposedPadding,
+    PaddingMode, RegBlock,
 };
-pub use handle::{ReadPadding, ReadRegion, ReadTarget, WritePadding, WriteRegion, WriteSource};
+pub use handle::{
+    ReadPadding, ReadRegion, ReadTarget, WritePadding, WriteRegion, WriteSource,
+};
 pub use value::{ByteArray, RegisterArray, RegisterValue};
 
 /// One operation yielded by a cursor.

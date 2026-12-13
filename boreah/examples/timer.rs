@@ -23,10 +23,7 @@ impl Timer {
 }
 
 fn main() -> Result<(), RequestError> {
-    let mut timer = Timer {
-        period: 0,
-        events: 3,
-    };
+    let mut timer = Timer { period: 0, events: 3 };
     timer.emulate(Request::write(0, &50u32.to_ne_bytes())?);
 
     let mut dst = [0; Timer::SIZE];

@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Layout-specific dispatch. The runtime owns the cursor, its loop and all
 //! byte movement.
 //!
@@ -136,8 +140,12 @@ fn dispatch(cfg: &Config, f: &Field, dir: Access) -> TokenStream {
     let body = if f.variant(dir).is_none() {
         let byte = f.fill;
         match dir {
-            Access::Read => quote!({ #side.fill(__part, #byte); #flow::Continue(#side) }),
-            Access::Write => quote!({ #side.ignore(__part); #flow::Continue(#side) }),
+            Access::Read => {
+                quote!({ #side.fill(__part, #byte); #flow::Continue(#side) })
+            }
+            Access::Write => {
+                quote!({ #side.ignore(__part); #flow::Continue(#side) })
+            }
         }
     } else if let Handling::Backed { zero, .. } = f.handling {
         let member = &f.member;
@@ -145,7 +153,9 @@ fn dispatch(cfg: &Config, f: &Field, dir: Access) -> TokenStream {
         let place = quote!(__regs.#member #subscript);
         let transfer = match dir {
             Access::Read => quote!(#side.load(__part, #place);),
-            Access::Write => quote!(#place = #side.store(__part, #zero, || #place);),
+            Access::Write => {
+                quote!(#place = #side.store(__part, #zero, || #place);)
+            }
         };
         let result = if f.notifies(dir) {
             let notify = &cfg.names.notify;
@@ -177,7 +187,9 @@ fn lend(cfg: &Config, f: &Field, dir: Access) -> TokenStream {
         quote!(#rt::Step::#step_variant(#access_enum::#variant(#index #side.#handle(__part))))
     };
     match (f.handling, dir, &f.read, &f.write) {
-        (Handling::Region, Access::Read, Some(read), _) => step(Access::Read, read, quote!(region)),
+        (Handling::Region, Access::Read, Some(read), _) => {
+            step(Access::Read, read, quote!(region))
+        }
         (Handling::Region, Access::Write, _, Some(write)) => {
             step(Access::Write, write, quote!(region))
         }
@@ -194,6 +206,8 @@ fn lend(cfg: &Config, f: &Field, dir: Access) -> TokenStream {
                 _ => input,
             }
         }
-        _ => unreachable!("only enabled manual fields and regions lend handles"),
+        _ => {
+            unreachable!("only enabled manual fields and regions lend handles")
+        }
     }
 }

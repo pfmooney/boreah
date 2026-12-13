@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Attribute macro for the Boreah runtime.
 #![forbid(unsafe_code)]
 
@@ -174,11 +178,8 @@ fn expand(config: Config) -> TokenStream {
     let raw = &item.ident;
     // A local item in a const argument may shadow the source layout's name.
     let layout_alias = format_ident!("__Boreah{}Self", original);
-    let mut types = AliasTypes {
-        raw: &layout_alias,
-        lengths: Vec::new(),
-        in_expr: false,
-    };
+    let mut types =
+        AliasTypes { raw: &layout_alias, lengths: Vec::new(), in_expr: false };
     let mut aliases = Vec::new();
     let mut type_checks = Vec::new();
     let field_types = format_ident!("__Boreah{}FieldTypes", original);
@@ -202,7 +203,9 @@ fn expand(config: Config) -> TokenStream {
                 quote!(#direct)
             }
         };
-        aliases.push(quote!(#[allow(non_camel_case_types)] type #ident = #alias_ty;));
+        aliases.push(
+            quote!(#[allow(non_camel_case_types)] type #ident = #alias_ty;),
+        );
         // Check identity in the layout's Self context. The function type is
         // invariant. Equal sizes alone can hide different strides or encodings.
         type_checks.push(quote! {
@@ -236,11 +239,8 @@ fn expand(config: Config) -> TokenStream {
     let api = quote!(#layout #access #cursor);
     let api = if let Some(module) = &config.module {
         let block = if config.private {
-            let docs = config
-                .item
-                .attrs
-                .iter()
-                .filter(|a| a.path().is_ident("doc"));
+            let docs =
+                config.item.attrs.iter().filter(|a| a.path().is_ident("doc"));
             quote! {
                 /// Opaque layout for addressing and nesting this register block.
                 #(#docs)*
@@ -279,7 +279,9 @@ fn expand(config: Config) -> TokenStream {
 fn child_visibility(vis: &Visibility) -> TokenStream {
     match vis {
         Visibility::Inherited => quote!(pub(super)),
-        Visibility::Restricted(r) if r.path.is_ident("self") => quote!(pub(super)),
+        Visibility::Restricted(r) if r.path.is_ident("self") => {
+            quote!(pub(super))
+        }
         Visibility::Restricted(r) if r.path.segments[0].ident == "super" => {
             let path = &r.path;
             quote!(pub(in super::#path))

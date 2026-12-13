@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Target-evaluated layout queries and the pure part decoder.
 
 use crate::{Config, Field, Handling};
@@ -8,11 +12,8 @@ use syn::ext::IdentExt;
 pub fn generate(cfg: &Config, raw: &Ident) -> TokenStream {
     let field = &cfg.names.field;
     let block = cfg.block();
-    let layout = if cfg.module.is_some() {
-        quote!(super::#raw)
-    } else {
-        quote!(#raw)
-    };
+    let layout =
+        if cfg.module.is_some() { quote!(super::#raw) } else { quote!(#raw) };
     let checks = member_checks(cfg);
     let field_enum = field_enum(cfg, &layout);
     let locate = locate_fn(cfg);
@@ -26,7 +27,8 @@ pub fn generate(cfg: &Config, raw: &Ident) -> TokenStream {
             quote!(#field::#name)
         })
         .collect();
-    let widths: Vec<_> = identities.iter().map(|id| quote!(#id.size())).collect();
+    let widths: Vec<_> =
+        identities.iter().map(|id| quote!(#id.size())).collect();
     let scratch: Vec<_> = cfg
         .fields
         .iter()
@@ -251,12 +253,18 @@ mod tests {
                     return None;
                 };
                 block.items.iter().find_map(|item| match item {
-                    syn::ImplItem::Fn(method) if method.sig.ident == "locate" => Some(method),
+                    syn::ImplItem::Fn(method)
+                        if method.sig.ident == "locate" =>
+                    {
+                        Some(method)
+                    }
                     _ => None,
                 })
             })
             .unwrap();
-        let Some(syn::Stmt::Expr(syn::Expr::Match(dispatch), _)) = lookup.block.stmts.last() else {
+        let Some(syn::Stmt::Expr(syn::Expr::Match(dispatch), _)) =
+            lookup.block.stmts.last()
+        else {
             panic!("expected a range match in locate");
         };
         assert_eq!(dispatch.arms.len(), 3);

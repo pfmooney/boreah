@@ -18,7 +18,9 @@ impl Device {
             match step {
                 Step::Read(DeviceRead::Control(out)) => out.set(self.control),
                 Step::Read(DeviceRead::Status(out)) => out.set(self.status),
-                Step::Write(DeviceWrite::Control(input)) => self.control = input.get(),
+                Step::Write(DeviceWrite::Control(input)) => {
+                    self.control = input.get()
+                }
             }
         }
     }
